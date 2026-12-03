@@ -1,0 +1,256 @@
+import { readPlatformReceipt } from './platform-receipt.js';
+import { searchUrls } from './search.js';
+import { filterIssues } from './filters.js';
+import type { Page, ElementHandle } from 'puppeteer-core';
+import { createHash } from 'node:crypto';
+import { BrowserManager } from './browser.js';
+import { bossPageUrl, jobUrl, ReviewError, UncertainError, type Adapter, type Config, type Job, type Selectors, type Incoming } from './types.js';
+
+const compact = (s: string) => s.replace(/\s+/g, '').trim();
+async function countVisible(page: Page, selector: string): Promise<number> {
+  return page.$$eval(selector, elements => elements.filter(e => {
+    const style = getComputedStyle(e);
+    return !!e.getClientRects().length && style.display !== 'none' && style.visibility !== 'hidden';
+  }).length);
+}
+async function visible(page: Page, selector: string): Promise<ElementHandle<Element>[]> {
+  const result: ElementHandle<Element>[] = [];
+  for (const element of await page.$$(selector)) {
+    if (await element.evaluate(e => {
+      const style = getComputedStyle(e);
+      return !!e.getClientRects().length && style.display !== 'none' && style.visibility !== 'hidden';
+    })) result.push(element);
+    else await element.dispose();
+  }
+  return result;
+}
+async function unique(page: Page, selector: string, label: string) {
+  const elements = await visible(page, selector);
+  if (elements.length !== 1) throw new ReviewError(`${label}匹配到 ${elements.length} 个可见元素，需要校准选择器`);
+  return elements[0];
+}
+async function text(page: Page, selector: string) {
+  return page.$eval(selector, e => e.textContent?.trim() ?? '').catch(() => '');
+}
+async function texts(page: Page, selector: string): Promise<string[]> {
+  return page.$$eval(selector, elements => elements.filter(e => !!e.getClientRects().length).map(e => e.textContent?.trim() ?? '').filter(Boolean));
+}
+async function waitUntil<T>(fn: () => Promise<T | false>, timeout = 8000): Promise<T> {
+  const start = Date.now();
+  do {
+    try { const value = await fn(); if (value !== false) return value; }
+    catch (error) {
+      if (!/Execution context was destroyed|Cannot find context|Cannot find execution context/.test((error as Error).message)) throw error;
+    }
+    await new Promise(r => setTimeout(r, 180));
+  } while (Date.now() - start < timeout);
+  throw new Error('页面状态核实超时');
+}
+export class BossAdapter implements Adapter {
+  constructor(readonly manager: BrowserManager, readonly settings: () => Config) {}
+  private async guard(page: Page, selectors: Selectors) {
+    bossPageUrl(page.url());
+    if (await countVisible(page, selectors.challenge)) throw new ReviewError('页面要求安全验证，请切换到可见浏览器处理');
+    if (/\/web\/user\//.test(page.url())) throw new ReviewError('登录已失效，请切换到可见浏览器重新登录');
+    const limited = await page.evaluate(() => /操作过于频繁|账号异常|今日沟通.*上限|访问异常/.test(document.body.innerText));
+    if (limited) throw new ReviewError('页面提示账号或操作限制，任务已停止');
+  }
+  async inspect(url?: string) {
+    const page = url ? await this.manager.navigate(bossPageUrl(url)) : await this.manager.current();
+    const s = this.settings().selectors;
+    await this.guard(page, s);
+    // Wait for the actual content, not networkidle or a fixed multi-second delay.
+    if (/\/job_detail\//.test(page.url())) await page.waitForSelector(s.jobTitle, { timeout: 8000 });
+    const counts: Record<string, number | string> = {};
+    for (const [name, selector] of Object.entries(s)) {
+      try { counts[name] = await countVisible(page, selector); } catch { counts[name] = '无效 CSS 选择器'; }
+    }
+    return {
+      url: page.url(), title: await text(page, s.jobTitle), company: await text(page, s.company),
+      recruiter: (await text(page, s.recruiter)).split(/\n/)[0].trim(), recruiterActivity: await text(page, s.recruiterActivity), salary: await text(page, s.salary), location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '', description: (await texts(page, s.description)).join('\n'),
+      diagnostics: { url: page.url().split('?')[0], counts, chatIdentity: await texts(page, s.chatIdentity), incomingPreview: (await texts(page, s.incoming)).slice(-3) },
+    };
+  }
+  async collect(url: string) {
+    const page = await this.manager.navigate(bossPageUrl(url)); const s = this.settings().selectors;
+    await this.guard(page, s);
+    await page.waitForSelector(s.jobCard, { timeout: 8000 });
+    const links = await page.$$eval(s.jobCard, (cards, linkSelector) => cards.flatMap(card => {
+      const a = card.querySelector<HTMLAnchorElement>(linkSelector);
+      return a?.href ? [{ url: a.href, title: a.textContent?.trim() ?? '' }] : [];
+    }), s.jobLink);
+    return links.flatMap(value => { try { return [{ ...value, url: jobUrl(value.url) }]; } catch { return []; } });
+  }
+  async discover(config: Config, checkpoint: () => void) {
+    const found = new Map<string, { url: string; title: string }>();
+    for (const url of searchUrls(config)) {
+      checkpoint();
+      const page = await this.manager.navigate(url), s = config.selectors;
+      await this.guard(page, s);
+      try { await page.waitForSelector(s.jobCard, { timeout: 10000 }); }
+      catch (error) {
+        await this.guard(page, s);
+        if (await page.evaluate(() => /没有找到|暂无相关|暂无职位|没有相关职位/.test(document.body.innerText))) continue;
+        throw error;
+      }
+      let stable = 0;
+      for (let turn = 0; turn < 12 && found.size < config.autoScanLimit; turn++) {
+        checkpoint(); await this.guard(page, s);
+        const links = await page.$$eval(s.jobCard, (cards, selector) => cards.flatMap(card => {
+          const link = card.querySelector<HTMLAnchorElement>(selector);
+          return link?.href ? [{ url: link.href, title: link.textContent?.trim() || '' }] : [];
+        }), s.jobLink);
+        const before = found.size;
+        for (const link of links) { try { const clean = jobUrl(link.url); found.set(clean, { ...link, url: clean }); } catch { /* Ignore non-job links. */ } }
+        stable = found.size === before ? stable + 1 : 0;
+        if (stable >= 2 || found.size >= config.autoScanLimit) break;
+        const count = links.length;
+        await page.evaluate(selector => {
+          const cards = document.querySelectorAll(selector), last = cards[cards.length - 1];
+          last?.scrollIntoView({ block: 'end' }); window.scrollBy(0, innerHeight);
+        }, s.jobCard);
+        await waitUntil(async () => (await page.$$(s.jobCard)).length > count || false, 1500).catch(() => {});
+      }
+      if (found.size >= config.autoScanLimit) break;
+    }
+    checkpoint(); return [...found.values()].slice(0, config.autoScanLimit);
+  }
+  private async verifyJob(page: Page, job: Job, s: Selectors) {
+    await this.guard(page, s);
+    if (jobUrl(page.url()) !== job.url) throw new ReviewError('当前页面与待联系职位不一致');
+    await page.waitForSelector(s.jobTitle);
+    const title = await text(page, s.jobTitle); const company = await text(page, s.company);
+    if (!job.title || !job.company || compact(title) !== compact(job.title) || compact(company) !== compact(job.company)) throw new ReviewError('职位或公司与清单不一致，请重新读取并核对岗位');
+    const recruiter = (await text(page, s.recruiter)).split(/\n/)[0].trim();
+    if (job.recruiter && compact(recruiter) !== compact(job.recruiter)) throw new ReviewError('招聘者已变化，请人工核对');
+    const description = (await texts(page, s.description)).join('\n');
+    if (!description.trim()) throw new ReviewError('未读取到完整 JD，停止联系');
+    const issues = filterIssues({ ...job, description, salary: await text(page, s.salary), location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '', recruiterActivity: await text(page, s.recruiterActivity) }, this.settings());
+    if (issues.length) throw new ReviewError(issues.join('；'));
+  }
+  private async verifyChat(page: Page, job: Job, s: Selectors) {
+    await this.guard(page, s);
+    if (!job.company || !job.recruiter) throw new ReviewError('缺少公司或招聘者，无法核对简历接收人');
+    const identities = await texts(page, s.chatIdentity);
+    const match = identities.filter(value => compact(value).includes(compact(job.company)) && compact(value).includes(compact(job.recruiter)));
+    if (match.length !== 1) throw new ReviewError('未能唯一核实聊天窗口的公司及招聘者，请校准 chatIdentity 选择器');
+  }
+  private async openChat(job: Job, s: Selectors) {
+    const page = await this.manager.navigate(bossPageUrl(job.chatUrl || 'https://www.zhipin.com/web/geek/chat'));
+    await this.guard(page, s);
+    await waitUntil(async () => await countVisible(page, s.chatIdentity) > 0 || await countVisible(page, s.chatListItem) > 0 || false);
+    try { await this.verifyChat(page, job, s); return page; } catch (error) {
+      if (!job.company || !job.recruiter) throw error;
+      const matches: ElementHandle<Element>[] = [];
+      for (const item of await visible(page, s.chatListItem)) {
+        const value = compact(await item.evaluate(e => e.textContent ?? ''));
+        if (value.includes(compact(job.company)) && value.includes(compact(job.recruiter))) matches.push(item);
+      }
+      if (matches.length !== 1) throw new ReviewError('聊天列表无法唯一定位该公司和招聘者，请在可见浏览器核对或校准 chatListItem');
+      await matches[0].click();
+      await waitUntil(async () => { try { await this.verifyChat(page, job, s); return true; } catch { return false; } });
+      return page;
+    }
+  }
+  async greet(job: Job, config: Config, checkpoint: () => void) {
+    let page = await this.manager.navigate(job.url); const s = config.selectors;
+    await this.verifyJob(page, job, s);
+    const button = await unique(page, s.startChat, '沟通按钮');
+    const label = await button.evaluate(e => e.textContent?.trim() ?? '');
+    if (label !== '立即沟通') throw new ReviewError(`当前按钮为“${label}”，不会重复联系已有会话`);
+    if (config.greetingMode === 'compose' && !job.greeting.trim()) throw new ReviewError('请先填写或生成招呼语');
+    checkpoint();
+    // Crossing the external side-effect boundary: all subsequent failures are uncertain.
+    try {
+      const browser = this.manager.browser!;
+      const existing = new Set((await browser.pages()).map(p => p.target()));
+      await button.click();
+      const result = await waitUntil(async () => {
+        checkpoint();
+        const pages = await browser.pages();
+        const popup = pages.find(p => !existing.has(p.target()) && p.url().startsWith('https://www.zhipin.com/'));
+        if (popup) { page = popup; this.manager.page = page; }
+        await this.guard(page, s);
+        const receipt = await page.evaluate(readPlatformReceipt, { company: job.company, recruiter: job.recruiter });
+        if (receipt) return { chatUrl: 'https://www.zhipin.com/web/geek/chat', evidence: receipt };
+        const sentText = await text(page, s.greetingSent);
+        if (/已.*发送|打招呼成功/.test(sentText)) return { chatUrl: '', evidence: `平台确认：${sentText}` };
+        const outgoing = await texts(page, s.outgoing);
+        if (outgoing.length) return { chatUrl: page.url().includes('/web/geek/chat') ? page.url() : '', evidence: `已显示发出消息：${outgoing.at(-1)}` };
+        if (await countVisible(page, s.input)) {
+          if (config.greetingMode === 'platform') return false;
+          await this.verifyChat(page, job, s);
+          const input = await unique(page, s.input, '消息输入框');
+          const send = await unique(page, s.send, '发送按钮');
+          await input.click(); await page.keyboard.sendCharacter(job.greeting);
+          const draft = await input.evaluate(e => (e as HTMLInputElement).value ?? e.textContent ?? '');
+          if (compact(draft) !== compact(job.greeting)) throw new Error('输入框内容与预览不一致');
+          if ((await texts(page, s.outgoing)).length) throw new Error('发现平台已自动发送消息，停止补发并等待核查');
+          await this.verifyChat(page, job, s); checkpoint();
+          await send.click();
+          await waitUntil(async () => (await texts(page, s.outgoing)).some(t => compact(t) === compact(job.greeting)) || false);
+          return { chatUrl: page.url().includes('/web/geek/chat') ? page.url() : '', evidence: '聊天记录中已出现与预览一致的发出消息' };
+        }
+        return false;
+      }, 12000);
+      // Recipient identity is re-verified every time, including generic chat landing URLs.
+      return { ...result, chatUrl: result.chatUrl || 'https://www.zhipin.com/web/geek/chat' };
+    } catch (error) { throw new UncertainError(`开聊后需核查：${(error as Error).message}`); }
+  }
+  async messages(job: Job, config: Config): Promise<Incoming[]> {
+    const s = config.selectors; const page = await this.openChat(job, s);
+    // Fingerprints use occurrence index, so two identical consecutive messages remain distinct.
+    const values = await texts(page, s.incoming);
+    const occurrences = new Map<string, number>();
+    return values.map(value => {
+      const n = (occurrences.get(value) ?? 0) + 1; occurrences.set(value, n);
+      return { text: value, fingerprint: createHash('sha256').update(`${value}\0${n}`).digest('hex') };
+    });
+  }
+  async bind(job: Job) {
+    const page = await this.manager.current(); const s = this.settings().selectors;
+    await this.verifyChat(page, job, s);
+    const url = bossPageUrl(page.url());
+    return url;
+  }
+  private async verifyLatestReply(page: Page, job: Job, s: Selectors) {
+    const values = await texts(page, s.incoming), latest = values.at(-1);
+    const count = values.filter(value => value === latest).length;
+    if (!latest || createHash('sha256').update(`${latest}\0${count}`).digest('hex') !== job.lastIncoming) throw new ReviewError('HR 最新消息已变化，请重新检查回复');
+  }
+  async sendResume(job: Job, config: Config, checkpoint: () => void) {
+    if (!job.resumeRequested || !job.lastIncoming || !job.chatUrl) throw new ReviewError('尚未确认收到 HR 的简历请求');
+    if (!job.resumeName.trim() || job.resumeName !== config.resumeName) throw new ReviewError('待发送简历版本与当前配置不一致，请重新确认');
+    const s = config.selectors; const page = await this.openChat(job, s);
+    if ((await texts(page, s.sentResume)).some(t => t.includes(job.resumeName))) throw new ReviewError('当前聊天已有同名简历记录，请人工核查，不会重复发送');
+    await this.verifyLatestReply(page, job, s);
+    const button = await unique(page, s.resumeButton, '发送简历入口');
+    const disabled = await button.evaluate(e => e.getAttribute('aria-disabled') === 'true' || (e as HTMLButtonElement).disabled || e.classList.contains('disabled'));
+    if (disabled) throw new ReviewError('当前会话尚不允许发送简历');
+    checkpoint();
+    // Some UI versions send immediately on the first click; treat it as a side effect.
+    try {
+      await button.click();
+      await waitUntil(async () => (await texts(page, s.sentResume)).some(value => value.includes(job.resumeName)) || await countVisible(page, s.resumeDialog) > 0 || false, 5000);
+      if ((await texts(page, s.sentResume)).some(value => value.includes(job.resumeName))) return `聊天记录中已出现附件：${job.resumeName}`;
+      const dialog = await unique(page, s.resumeDialog, '简历弹窗');
+      const items = await dialog.$$(s.resumeItem);
+      const matches: ElementHandle<Element>[] = [];
+      for (const item of items) {
+        const value = await item.evaluate(e => e.textContent?.trim() ?? '');
+        if (compact(value) === compact(job.resumeName)) matches.push(item);
+      }
+      if (matches.length !== 1) throw new Error(`附件名称未唯一匹配“${job.resumeName}”，请校准 resumeItem 到文件名元素`);
+      await matches[0].click();
+      const candidates = await dialog.$$(s.resumeConfirm); const confirms: ElementHandle<Element>[] = [];
+      for (const candidate of candidates) {
+        if (await candidate.evaluate(e => !!e.getClientRects().length && /^(发送|确认发送|确定)$/.test(e.textContent?.trim() ?? '') && !(e as HTMLButtonElement).disabled)) confirms.push(candidate);
+      }
+      if (confirms.length !== 1) throw new Error('无法唯一确定简历确认按钮');
+      await this.verifyChat(page, job, s); await this.verifyLatestReply(page, job, s); checkpoint();
+      await confirms[0].click();
+      await waitUntil(async () => (await texts(page, s.sentResume)).some(t => t.includes(job.resumeName)) || false);
+      return `聊天记录中已出现附件：${job.resumeName}`;
+    } catch (error) { throw new UncertainError(`简历操作后需核查：${(error as Error).message}`); }
+  }
+}

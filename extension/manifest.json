@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "向前 · BOSS 求职助手",
+  "version": "0.2.0",
+  "description": "在普通浏览器中连接本机求职助手，读取选定的 BOSS 页面并执行你启动的任务。",
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": ["https://www.zhipin.com/*", "http://127.0.0.1/*"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_popup": "popup.html", "default_title": "向前求职助手" },
+  "content_scripts": [{
+    "matches": ["https://www.zhipin.com/*"],
+    "exclude_matches": ["https://www.zhipin.com/web/user/*"],
+    "js": ["dom.js", "content.js"],
+    "run_at": "document_idle",
+    "all_frames": false
+  }]
+}

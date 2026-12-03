@@ -1,0 +1,146 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Store } from '../src/store.js';
+import { Runner } from '../src/runner.js';
+import { AutoApply } from '../src/auto-apply.js';
+import { activityIssue, filterIssues } from '../src/filters.js';
+import { searchUrls } from '../src/search.js';
+import { configSchema, UncertainError, type Adapter, type Job } from '../src/types.js';
+
+function fixture() {
+  const store = new Store(':memory:');
+  store.saveConfig({ profile: 'Python 项目经历', profileConfirmed: true, keywords: ['Python'], batchLimit: 1, autoScanLimit: 10 });
+  const calls = { greeted: [] as string[], analyzed: [] as string[] };
+  const detail = (key: string): Partial<Job> => ({ title: 'Python 工程师', company: `公司-${key}`, recruiter: '王女士', description: `Python 开发 ${['短期', '外派', '驻场'][Number(key)] || '长期正式岗位'}` });
+  const adapter: Adapter = {
+    async discover() { return ['0', '1', '2', '3', '4'].map(key => ({ url: `https://www.zhipin.com/job_detail/${key}.html` })); },
+    async inspect(url) { return detail(url!.match(/\/(\w+)\.html/)![1]); },
+    async collect() { return []; }, async messages() { return []; }, async sendResume() { throw new Error('unexpected attachment'); },
+    async greet(job, _config, checkpoint) { checkpoint(); calls.greeted.push(job.url); return { chatUrl: 'https://www.zhipin.com/web/geek/chat', evidence: '已核实' }; },
+  };
+  const runner = new Runner(store, adapter, () => store.config(), fn => fn());
+  const auto = new AutoApply(store, adapter, runner, () => store.config(), fn => fn());
+  const analyze = async (job: Job) => { calls.analyzed.push(job.url); return { greeting: '您好' }; };
+  return { store, adapter, runner, auto, calls, analyze, close() { auto.stop(); store.close(); } };
+}
+
+test('recruiter activity filters known stale roles and keeps unknown or recent activity', async () => {
+  for (const status of ['7天前活跃', '一周前在线', '两个月前活跃', '7天以上未活跃', '长期未登录']) assert.match(activityIssue(status, 7), /不活跃/);
+  for (const status of ['6天前活跃', '刚刚活跃', '本周活跃', '在线', '招聘者姓名', '']) assert.equal(activityIssue(status, 7), '');
+  assert.equal(activityIssue('一个月前活跃', 0), '');
+  const f = fixture();
+  try {
+    const inspect = f.adapter.inspect;
+    f.adapter.inspect = async url => ({ ...await inspect(url), recruiterActivity: url?.endsWith('/3.html') ? '一周前活跃' : '今日活跃' });
+    await f.auto.start(f.analyze);
+    const inactive = f.store.jobs().find(job => job.url.endsWith('/3.html'))!;
+    assert.equal(inactive.state, 'filtered');
+    assert.match(inactive.note, /近期不活跃/);
+    f.store.resetDraft(inactive.id);
+    assert.throws(() => f.runner.queue([inactive.id]), /近期不活跃/);
+    assert.deepEqual(f.calls.greeted, ['https://www.zhipin.com/job_detail/4.html']);
+  } finally { f.close(); }
+});
+
+test('each screening reports only the exclusions from that run and keeps every matching rule', async () => {
+  const f = fixture();
+  try {
+    f.store.saveConfig({ ...f.store.config(), districts: ['余杭区'] });
+    const inspect = f.adapter.inspect;
+    f.adapter.inspect = async url => ({ ...await inspect(url), location: '杭州', workAddress: '杭州滨江区', salary: '25-35K' });
+    await f.auto.screen();
+    const report = f.store.screenReport()!;
+    assert.equal(report.excluded.length, 5);
+    assert.deepEqual(report.excluded[0].issues.map(issue => issue.rule), ['JD 排除词', '区县不匹配', '超过薪资上限']);
+    assert.equal(f.auto.status().skipped, report.excluded.length);
+    f.adapter.discover = async () => [{ url: 'https://www.zhipin.com/job_detail/4.html' }];
+    await f.auto.screen();
+    assert.equal(f.auto.status().report?.excluded.length, 1);
+    assert.equal(f.store.get(f.auto.status().report!.excluded[0].jobId).url, 'https://www.zhipin.com/job_detail/4.html');
+    assert.deepEqual(f.calls.greeted, []);
+  } finally { f.close(); }
+});
+
+test('screening deduplicates confirmed submissions even when a URL has new tracking parameters', async () => {
+  const f = fixture();
+  try {
+    await f.auto.start(f.analyze);
+    const contacted = f.store.jobs().find(job => job.state === 'waiting_reply')!;
+    f.store.reconcile(contacted.id, 'closed', '结束沟通');
+    assert.ok(f.store.submittedIds().has(contacted.id));
+    const duplicateUrl = contacted.url + '?from=another-search#detail';
+    assert.equal(f.store.add({ url: duplicateUrl }).id, contacted.id);
+    f.adapter.discover = async () => [{ url: duplicateUrl }, { url: contacted.url }];
+    f.adapter.inspect = async () => { throw new Error('已打招呼岗位不应重新读取详情'); };
+    await f.auto.screen();
+    assert.deepEqual(f.auto.status().report?.excluded.map(row => [row.jobId, row.issues[0].rule]), [[contacted.id, '已打招呼']]);
+    assert.equal(f.auto.status().scanned, 0);
+    assert.equal(f.calls.greeted.length, 1);
+  } finally { f.close(); }
+});
+
+test('JD rules default to all three requested words and also protect manual queues', () => {
+  const f = fixture();
+  try {
+    for (const word of ['短期', '外派', '驻 场', '非驻场']) {
+      const job = f.store.add({ url: `https://www.zhipin.com/job_detail/j${f.store.jobs().length}.html`, title: 'Python', company: '公司', recruiter: 'HR', description: `正式岗位，${word}` });
+      assert.match(filterIssues(job, f.store.config()).join(''), /JD 命中排除词/);
+      assert.throws(() => f.runner.queue([job.id]), /JD 命中排除词/);
+    }
+    assert.deepEqual(configSchema.parse({}).jdExcludes, ['短期', '外派', '驻场']);
+  } finally { f.close(); }
+});
+
+test('automatic apply filters before AI and greeting, respects cap, and leaves unrelated queued jobs alone', async () => {
+  const f = fixture();
+  try {
+    const unrelated = f.store.add({ url: 'https://www.zhipin.com/job_detail/unrelated.html', state: 'queued', title: 'Python', company: '其他公司', recruiter: 'HR', description: 'Python' });
+    await f.auto.start(f.analyze);
+    assert.deepEqual(f.calls.greeted, ['https://www.zhipin.com/job_detail/3.html']);
+    assert.deepEqual(f.calls.analyzed, [], 'platform greetings do not call AI');
+    assert.equal(f.store.jobs().filter(job => job.state === 'filtered').length, 3);
+    assert.equal(f.store.get(unrelated.id).state, 'queued');
+    assert.equal(f.auto.progress.greeted, 1); assert.equal(f.auto.progress.scanned, 4);
+    assert.equal(f.runner.monitoring, true);
+    await f.auto.start(f.analyze);
+    assert.equal(f.calls.greeted.length, 2, 'the second run only contacts the next fresh job');
+    assert.equal(new Set(f.calls.greeted).size, 2);
+    const filtered = f.store.jobs().find(job => job.state === 'filtered')!;
+    f.store.resetDraft(filtered.id); assert.equal(f.store.get(filtered.id).state, 'draft');
+  } finally { f.close(); }
+});
+
+test('pause during discovery prevents all later contact and uncertainty stops the automatic loop', async () => {
+  const f = fixture();
+  try {
+    let release!: () => void;
+    f.adapter.discover = async () => { await new Promise<void>(done => release = done); return [{ url: 'https://www.zhipin.com/job_detail/3.html' }]; };
+    const done = f.auto.start(f.analyze); f.auto.stop(); release(); await done;
+    assert.equal(f.calls.greeted.length, 0); assert.equal(f.auto.progress.phase, 'paused');
+    f.adapter.discover = async () => [{ url: 'https://www.zhipin.com/job_detail/3.html' }, { url: 'https://www.zhipin.com/job_detail/4.html' }];
+    f.adapter.greet = async () => { throw new UncertainError('点击后失联'); };
+    await f.auto.start(f.analyze);
+    assert.equal(f.store.jobs().filter(job => job.state === 'uncertain').length, 1);
+    assert.equal(f.auto.progress.phase, 'error'); assert.equal(f.runner.monitoring, false);
+    assert.equal(f.store.jobs().length, 1, 'later candidates are not sent after uncertainty');
+  } finally { f.close(); }
+});
+
+test('automatic search encodes cities and keywords, rejects unknown cities before sending', () => {
+  const urls = searchUrls(configSchema.parse({ keywords: ['C++', 'Python'], cities: ['上海', '杭州'] }));
+  assert.equal(urls.length, 4);
+  assert.equal(new URL(urls[0]).searchParams.get('query'), 'C++');
+  assert.equal(new URL(urls[0]).searchParams.get('city'), '101020100');
+  assert.equal(new URL(urls[2]).searchParams.get('city'), '101210100');
+  assert.throws(() => searchUrls(configSchema.parse({ keywords: ['Python'], cities: ['不存在的城市'] })), /无法识别/);
+  assert.throws(() => searchUrls(configSchema.parse({})), /关键词/);
+});
+
+test('automatic progress does not claim listening after the listener stops', async () => {
+  const f = fixture();
+  try {
+    await f.auto.start(f.analyze); f.runner.pause();
+    assert.equal(f.auto.status().phase, 'paused');
+    assert.match(f.auto.status().message, /监听已停止/);
+  } finally { f.close(); }
+});

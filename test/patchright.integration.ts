@@ -1,0 +1,146 @@
+import { PatchrightAdapter } from '../src/patchright-adapter.js';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PatchrightManager } from '../src/patchright.js';
+import { BrowserManager } from '../src/browser.js';
+import { DemoSite, DEMO_JOBS, demoConfig } from '../src/demo.js';
+import { Store } from '../src/store.js';
+import { Runner } from '../src/runner.js';
+import { removeTestDir } from './helpers.js';
+import { AutoApply } from '../src/auto-apply.js';
+import { AiService } from '../src/ai.js';
+import { configSchema } from '../src/types.js';
+import { readPlatformReceipt } from '../src/platform-receipt.js';
+
+for (const resumeMode of ['picker', 'immediate', 'changed']) test(`Patchright greeting and resume flow: ${resumeMode}`, { timeout: 60000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-patchright-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  store.saveConfig({ profile: 'Python 真实项目经历', profileConfirmed: true, resumeName: '演示简历.pdf' });
+  const config = () => demoConfig(store.config());
+  const site = new DemoSite(new BrowserManager(dir), config);
+  const adapter = new PatchrightAdapter(manager, config);
+  const runner = new Runner(store, adapter, config, fn => fn());
+  try {
+    await manager.launch(true);
+    assert.equal(manager.context!.pages().length, 1, 'startup page is closed');
+    await manager.context!.route('**/*', async route => {
+      const request = route.request(), url = new URL(request.url());
+      if (url.origin !== 'https://www.zhipin.com') { await route.abort(); return; }
+      if (url.pathname === '/demo-event') {
+        const data = request.postDataJSON(), chat = site.chat(data.key);
+        if (data.type === 'greet') { chat.greeting = true; site.sent++; }
+        if (data.type === 'resume' && chat.incoming.length) { chat.resumes.push(config().resumeName); site.sent++; }
+        await route.fulfill({ json: { ok: true } }); return;
+      }
+      let body = site.html(url);
+      if (resumeMode === 'immediate') body = body.replace("function resume(){document.querySelector('#picker').hidden=false}", "async function resume(){await event('resume');location.reload()}");
+      if (resumeMode === 'changed') body = body.replace("function resume(){document.querySelector('#picker').hidden=false}", "function resume(){document.querySelector('#picker').hidden=false;document.querySelector('.received .text').textContent='不用发简历'}");
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    });
+    const source = DEMO_JOBS[0], url = `https://www.zhipin.com/job_detail/${source.key}.html`;
+    const details = await adapter.inspect(url);
+    assert.equal(details.company, source.company);
+    const job = store.add({ ...details, url });
+    await assert.rejects(runner.sendResume(job.id));
+    runner.queue([job.id]); await runner.start();
+    assert.equal(store.get(job.id).state, 'waiting_reply', store.get(job.id).note);
+    assert.equal(site.sent, 1);
+    site.addReply(source.key, '请发一份附件简历，谢谢');
+    await manager.page!.reload({ waitUntil: 'domcontentloaded' });
+    await runner.checkReplies();
+    assert.equal(store.get(job.id).state, 'resume_ready', store.get(job.id).note);
+    await runner.sendResume(job.id);
+    if (resumeMode === 'changed') { assert.equal(site.sent, 1); assert.equal(store.get(job.id).state, 'uncertain'); return; }
+    assert.equal(store.get(job.id).state, 'resume_sent', store.get(job.id).note);
+    assert.equal(site.sent, 2);
+    await assert.rejects(runner.sendResume(job.id));
+    assert.equal(site.sent, 2);
+    await manager.page!.goto(url);
+    await assert.rejects(adapter.greet({ ...store.get(job.id), company: '错误公司' }, config(), () => {}), /不一致/);
+    assert.equal(site.sent, 2, 'identity mismatch cannot send');
+    await manager.close(); assert.equal(manager.connected, false);
+    await manager.launch(true); assert.equal(manager.connected, true);
+  } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
+});
+
+test('default BOSS greeting works with new recruiter heading, whitespace keywords, no profile or message configuration', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-platform-receipt-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  store.saveConfig({ keywords: ['agent开发'], defaultGreeting: '', ai: { enabled: true, baseUrl: '', model: '' } });
+  const config = () => { const c = demoConfig(store.config()); return { ...c, selectors: { ...c.selectors, recruiter: configSchema.parse({}).selectors.recruiter } }; };
+  const adapter = new PatchrightAdapter(manager, config), runner = new Runner(store, adapter, config, fn => fn());
+  let sends = 0;
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      if (new URL(route.request().url()).pathname === '/sent') { sends++; await route.fulfill({ json: { ok: true } }); return; }
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<h1 class="demo-title">Agent 开发</h1><p class="company-name">示例公司</p><div class="job-boss-info"><h2>杨女士\n<span>在线</span></h2></div><div class="job-sec-text">Agent 开发，长期正式岗位</div><button class="btn-startchat" onclick="greet()">立即沟通</button><script>async function greet(){await fetch('/sent');document.querySelector('button').textContent='继续沟通';document.body.insertAdjacentHTML('beforeend','<section class="dialog-container"><div>杨女士 · 示例公司 · 招聘者</div><span>已发送</span><div class="text">BOSS 中预先设置的招呼</div><textarea></textarea><button>发送</button></section>')}</script>` });
+    });
+    const url = 'https://www.zhipin.com/job_detail/platform-test.html';
+    const fields = await adapter.inspect(url);
+    assert.equal(fields.recruiter, '杨女士', 'online status is not part of the recipient name');
+    const job = store.add({ ...fields, url });
+    runner.queue([job.id]); await runner.start();
+    assert.equal(store.get(job.id).state, 'waiting_reply', store.get(job.id).note);
+    assert.match(store.get(job.id).note, /BOSS 已确认发送平台招呼/);
+    assert.equal(sends, 1);
+    assert.equal(await manager.page!.locator('textarea').inputValue(), '', 'no extra message is entered');
+    await assert.rejects(adapter.greet(store.get(job.id), config(), () => {}), /不会重复联系/);
+    assert.equal(sends, 1);
+    assert.equal(await manager.page!.evaluate(readPlatformReceipt, { company: '其他公司', recruiter: '杨女士' }), false);
+    await manager.page!.locator('.dialog-container span').evaluate(element => element.textContent = '待发送');
+    assert.equal(await manager.page!.evaluate(readPlatformReceipt, { company: '示例公司', recruiter: '杨女士' }), false, 'draft text without a sent receipt is not success');
+  } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
+});
+
+test('one-click Patchright searches and reads full JD before filtering and greeting', { timeout: 60000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-auto-browser-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  store.saveConfig({ profile: 'Python TypeScript SQL 项目经验', profileConfirmed: true, keywords: ['Python', 'TypeScript', 'SQL'], districts: ['余杭区'], autoScanLimit: 3, batchLimit: 1 });
+  const config = () => demoConfig(store.config()), ai = new AiService();
+  const site = new DemoSite(new BrowserManager(dir), config);
+  const adapter = new PatchrightAdapter(manager, config), runner = new Runner(store, adapter, config, fn => fn());
+  const auto = new AutoApply(store, adapter, runner, config, fn => fn());
+  const searches: string[] = [];
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      const request = route.request(), url = new URL(request.url());
+      if (url.origin !== 'https://www.zhipin.com') { await route.abort(); return; }
+      if (url.pathname === '/demo-event') {
+        const data = request.postDataJSON();
+        assert.equal(data.key, 'demo-data', 'excluded JD must never contact its HR');
+        assert.equal(data.type, 'greet', 'no attachment before HR reply');
+        site.chat(data.key).greeting = true; site.sent++;
+        await route.fulfill({ json: { ok: true } }); return;
+      }
+      if (url.pathname === '/web/geek/jobs') searches.push(url.searchParams.get('query') || '');
+      let body = site.html(url);
+      if (url.pathname === '/web/geek/jobs') {
+        body = body.replace(/<a class="job-name" href="([^"]+)">([^<]+)<\/a>/g, (_match, href, title) => `<span class="job-name" onclick="event.stopPropagation();document.querySelector('a.more-job-btn').href='${href}'">${title}</span>`);
+        body = body.replace('</main>', '<a class="more-job-btn" href="/job_detail/demo-python.html">查看更多信息</a><script>document.querySelectorAll(".job-card-box").forEach(card=>card.onclick=()=>card.querySelector(".job-name").click())</script></main>');
+      }
+      if (url.pathname.startsWith('/job_detail/')) {
+        body = body.replace('上海·徐汇区', '杭州').replace('</main>', '<div class="job-location"><div class="location-address">杭州余杭区文一西路</div></div></main>');
+      }
+      if (url.pathname.includes('/job_detail/demo-python')) body = body.replace(DEMO_JOBS[0].description, DEMO_JOBS[0].description + '工作要求。'.repeat(5000) + '驻场开发');
+      if (url.pathname.includes('/job_detail/demo-tools')) body = body.replace(DEMO_JOBS[1].description, DEMO_JOBS[1].description + '短期外派项目');
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    });
+    await auto.start((job, c) => ai.analyze(job, c)); auto.stop();
+    assert.deepEqual(searches, ['Python']);
+    assert.equal(site.sent, 1);
+    assert.equal(store.jobs().filter(job => job.state === 'filtered').length, 2);
+    assert.ok(store.jobs().find(job => job.url.includes('demo-python'))!.note.includes('驻场'), 'words past 20,000 characters still block contact');
+    assert.equal(store.jobs().find(job => job.url.includes('demo-data'))!.state, 'waiting_reply');
+    assert.equal(store.jobs().find(job => job.url.includes('demo-data'))!.workAddress, '杭州余杭区文一西路');
+    assert.equal(auto.progress.greeted, 1);
+    // Re-reading a JD immediately before click also protects manually approved jobs.
+    const blocked = store.jobs().find(job => job.url.includes('demo-tools'))!;
+    await assert.rejects(adapter.greet({ ...blocked, description: 'TypeScript 开发' }, config(), () => {}), /JD 命中排除词/);
+    assert.equal(site.sent, 1);
+  } finally { auto.stop(); await auto.done; await manager.close(); store.close(); removeTestDir(dir); }
+});

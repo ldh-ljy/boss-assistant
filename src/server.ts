@@ -1,0 +1,238 @@
+import express from 'express';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, existsSync } from 'node:fs';
+import { resolve, dirname, join, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { Runtime } from './runtime.js';
+import { AiService } from './ai.js';
+import { jobUrl, bossPageUrl, districtsSchema } from './types.js';
+import { acquireInstanceLock } from './instance-lock.js';
+import { filterIssues } from './filters.js';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export function createApp(dataDir = resolve(root, 'data')) {
+  const runtime = new Runtime(dataDir); const ai = new AiService();
+  const token = randomBytes(32).toString('hex');
+  const app = express(); let mutating = false;
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    const host = req.headers.host || '';
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) { res.status(403).json({ error: '只允许本机访问' }); return; }
+    const origin = req.headers.origin;
+    if (req.path.startsWith('/bridge/')) {
+      if (origin && !/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) { res.status(403).json({ error: '仅允许配对扩展连接' }); return; }
+      if (origin) { res.setHeader('Access-Control-Allow-Origin', origin); res.setHeader('Vary', 'Origin'); }
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Extension-Id');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'OPTIONS') { res.sendStatus(origin ? 204 : 403); return; }
+      next(); return;
+    }
+    if (origin && origin !== `http://${host}`) { res.status(403).json({ error: '拒绝跨站请求' }); return; }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    next();
+  });
+  app.use(express.json({ limit: '15mb' }));
+  app.post('/bridge/pair', (req, res) => {
+    try {
+      const input = z.object({ extensionId: z.string().regex(/^[a-p]{32}$/), code: z.string().length(20) }).parse(req.body);
+      if (req.headers.origin && req.headers.origin !== `chrome-extension://${input.extensionId}`) throw new Error('扩展来源不匹配');
+      res.json(runtime.bridge.pair(input.extensionId, input.code));
+    } catch { res.status(403).json({ error: '配对失败，请检查配对码、有效期和扩展来源' }); }
+  });
+  app.use('/bridge', (req, res, next) => {
+    const id = String(req.headers['x-extension-id'] || ''); const authorization = req.headers.authorization || '';
+    if (!authorization.startsWith('Bearer ') || !runtime.bridge.authorize(id, authorization.slice(7)) || (req.headers.origin && req.headers.origin !== `chrome-extension://${id}`)) { res.status(403).json({ error: '扩展尚未配对或凭据已失效' }); return; }
+    next();
+  });
+  app.post('/bridge/poll', (req, res) => {
+    try { res.json(runtime.bridge.poll(z.string().parse(req.body.url), runtime.mode === 'real' && runtime.transport === 'extension')); }
+    catch { res.status(400).json({ error: '请绑定有效的 BOSS 官网标签页' }); }
+  });
+  app.post('/bridge/progress', (req, res) => {
+    try { const value = z.object({ id: z.string(), phase: z.enum(['greet_clicked', 'text_clicked', 'resume_clicked', 'resume_confirmed']) }).parse(req.body); runtime.bridge.progress(value.id, value.phase); res.json({ ok: true }); }
+    catch { res.status(409).json({ error: '任务已取消或过期，请停止操作' }); }
+  });
+  app.post('/bridge/result', (req, res) => {
+    const value = z.object({ id: z.string(), result: z.unknown().optional(), error: z.object({ message: z.string().max(1000), uncertain: z.boolean() }).optional() }).safeParse(req.body);
+    if (!value.success) { res.status(400).json({ error: '无效扩展结果' }); return; }
+    res.json(runtime.bridge.complete(value.data.id, value.data.result, value.data.error));
+  });
+  app.get('/', (_req, res) => { res.type('html').send(readFileSync(join(root, 'public/index.html'), 'utf8').replace('__SESSION_TOKEN__', token)); });
+  app.use(express.static(join(root, 'public'), { index: false }));
+  app.use('/api', (req, res, next) => {
+    if (req.headers['x-session-token'] !== token) { res.status(403).json({ error: '会话已失效，请刷新本地面板' }); return; }
+    next();
+  });
+  const snapshot = () => ({ mode: runtime.mode, transport: runtime.transport, extension: runtime.bridge.status(), extensionFolder: join(root, 'extension'), switching: runtime.switching, config: runtime.store.config(), hasKey: !!ai.key, browser: runtime.browserStatus(), runner: runtime.runner.status(), auto: runtime.auto.status(), jobs: runtime.store.jobs(), candidateIds: runtime.runner.candidates().map(job => job.id), submittedIds: [...runtime.store.submittedIds()], events: runtime.store.events() });
+  const idle = () => { if (runtime.runner.busy || runtime.runner.running || runtime.auto.running || runtime.switching) throw new Error('请先暂停并等待当前操作结束'); };
+  function post(path: string, action: (body: any) => Promise<unknown> | unknown, concurrent = false) {
+    app.post(`/api${path}`, async (req, res) => {
+      if (!concurrent && mutating) { res.status(409).json({ error: '另一项操作正在进行，请稍候' }); return; }
+      if (!concurrent) mutating = true;
+      try { if (runtime.switching && path !== '/pause') throw new Error('正在切换浏览器，请稍候'); res.json(await action(req.body ?? {})); }
+      catch (error) {
+        const message = error instanceof z.ZodError ? error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('；') : (error as Error).message;
+        res.status(400).json({ error: message });
+      } finally { if (!concurrent) mutating = false; }
+    });
+  }
+  app.get('/api/state', (_req, res) => res.json(snapshot()));
+  app.get('/api/browser/diagnostics', (_req, res) => res.json({ browser: runtime.browserStatus(), events: runtime.mode === 'real' && runtime.transport === 'extension' ? [] : runtime.activeBrowser.diagnostics }));
+  post('/extension/code', () => { idle(); return runtime.bridge.createPairCode(); });
+  post('/transport', async body => { idle(); await runtime.selectTransport(z.enum(['extension', 'puppeteer', 'patchright']).parse(body.transport)); return snapshot(); });
+  post('/mode', async body => { idle(); await runtime.switchMode(z.enum(['real', 'demo']).parse(body.mode)); return snapshot(); });
+  post('/browser', async body => { idle(); await runtime.launch(z.boolean().parse(body.headless)); return snapshot(); });
+  post('/browser/close', async () => { idle(); runtime.runner.pause(); await runtime.manager.exclusive(() => runtime.activeBrowser.close()); return snapshot(); });
+  post('/settings', body => {
+    idle(); runtime.runner.pause();
+    const config = runtime.store.saveConfig(body.config);
+    if (typeof body.apiKey === 'string' && body.apiKey.trim()) ai.key = body.apiKey.trim();
+    if (body.clearKey === true) ai.key = '';
+    return { config, hasKey: !!ai.key };
+  });
+  post('/settings/districts', body => {
+    idle();
+    const { districts } = z.object({ districts: districtsSchema }).parse(body);
+    const config = runtime.store.saveConfig({ ...runtime.store.config(), districts });
+    for (const job of runtime.store.jobs()) {
+      if (job.state === 'filtered' && job.gaps.some(reason => reason.startsWith('工作地址未匹配 ')) && !filterIssues(job, config).length) {
+        runtime.store.update(job.id, { state: 'draft', gaps: [], note: '符合新的区县条件，待选择' });
+      }
+    }
+    return snapshot();
+  });
+  post('/profile/import', async body => {
+    idle();
+    const input = z.object({ name: z.string().max(200), data: z.string().max(14_000_000) }).parse(body);
+    const buffer = Buffer.from(input.data, 'base64');
+    if (buffer.byteLength > 10 * 1024 * 1024) throw new Error('文件超过10MB');
+    let text: string;
+    if (/\.pdf$/i.test(input.name)) {
+      const { PDFParse } = await import('pdf-parse');
+      const parser = new PDFParse({ data: buffer });
+      try { text = (await parser.getText()).text; } finally { await parser.destroy(); }
+    } else if (/\.docx$/i.test(input.name)) {
+      const mammoth = await import('mammoth');
+      text = (await mammoth.extractRawText({ buffer })).value;
+    } else if (/\.txt$/i.test(input.name)) text = buffer.toString('utf8');
+    else throw new Error('支持 PDF、DOCX 和 UTF-8 TXT 文件');
+    if (!text.trim()) throw new Error('没有提取到文字；扫描版 PDF 请先转成可复制文字');
+    return { text: text.slice(0, 30000), truncated: text.length > 30000 };
+  });
+  post('/jobs/import', body => {
+    idle();
+    const input = z.object({ urls: z.array(z.string()).min(1).max(100) }).parse(body);
+    const urls = input.urls.map(jobUrl);
+    const jobs = urls.map(url => runtime.store.add({ url }));
+    return { jobs };
+  });
+  post('/jobs/collect', async body => {
+    idle(); const url = bossPageUrl(z.string().parse(body.url));
+    const jobs = await runtime.manager.exclusive(() => runtime.adapter.collect(url));
+    return { jobs: jobs.slice(0, 100).map(job => runtime.store.add(job)) };
+  });
+  post('/inspect', async body => {
+    idle();
+    const job = body.id ? runtime.store.get(z.string().parse(body.id)) : undefined;
+    return runtime.manager.exclusive(async () => {
+      const result = await runtime.adapter.inspect(job?.url);
+      if (job && job.state === 'draft') {
+        const fields = z.object({ title: z.string().optional(), company: z.string().optional(), recruiter: z.string().optional(), recruiterActivity: z.string().optional(), salary: z.string().optional(), location: z.string().optional(), workAddress: z.string().optional(), description: z.string().optional() }).parse(result);
+        runtime.store.update(job.id, fields);
+        return { ...result, id: job.id };
+      }
+      return result;
+    });
+  });
+  post('/screenshot', async () => {
+    if (runtime.mode === 'real' && runtime.transport === 'extension') throw new Error('扩展模式请直接查看普通浏览器窗口；面板不截取你的其他标签页');
+    idle(); const name = await runtime.manager.exclusive(() => runtime.activeBrowser.screenshot());
+    return { name };
+  });
+  app.get('/api/screenshot/:name', (req, res) => {
+    const name = basename(req.params.name);
+    if (!/^page-\d+\.png$/.test(name)) { res.sendStatus(404); return; }
+    const path = join(runtime.activeBrowser.dataDir, 'diagnostics', name);
+    if (!existsSync(path)) { res.sendStatus(404); return; }
+    res.sendFile(path);
+  });
+  post('/jobs/update', body => {
+    idle();
+    const input = z.object({ id: z.string(), greeting: z.string().max(500).optional() }).parse(body);
+    const job = runtime.store.get(input.id);
+    if (job.state !== 'draft') throw new Error('只允许修改草稿岗位');
+    return runtime.store.update(input.id, { greeting: input.greeting ?? job.greeting });
+  });
+  post('/jobs/analyze', async body => {
+    idle(); const job = runtime.store.get(z.string().parse(body.id));
+    if (job.state !== 'draft') throw new Error('只允许分析草稿岗位');
+    if (!job.description) throw new Error('请先读取岗位详情');
+    const result = await ai.analyze(job, runtime.config());
+    return runtime.store.update(job.id, result);
+  });
+  post('/jobs/reply', async body => { idle(); const job = runtime.store.get(z.string().parse(body.id)); if (!job.lastMessage) throw new Error('没有可供处理的 HR 回复'); return { text: await ai.reply(job, runtime.config()) }; });
+  post('/jobs/bind', async body => {
+    idle(); const job = runtime.store.get(z.string().parse(body.id));
+    const chatUrl = await runtime.manager.exclusive(() => runtime.adapter.bind(job));
+    return runtime.store.update(job.id, { chatUrl, note: '已核实并绑定当前会话' });
+  });
+  post('/queue', body => { idle(); runtime.runner.queue(z.array(z.string()).parse(body.ids)); return snapshot(); });
+  post('/jobs/reset', body => { idle(); runtime.store.resetDraft(z.string().parse(body.id)); return snapshot(); });
+  post('/start', () => {
+    idle(); if (!runtime.ready()) throw new Error('浏览器未连接，请先打开登录窗口或绑定扩展，或打开自动化浏览器');
+    if (!runtime.store.jobs().some(j => j.state === 'queued')) throw new Error('队列为空，请先选择草稿岗位加入队列');
+    void runtime.runner.start().catch(error => { runtime.store.event(null, 'error', (error as Error).message); runtime.runner.pause(); });
+    return snapshot();
+  });
+  post('/jobs/screen', () => {
+    idle(); if (!runtime.ready()) throw new Error('请先打开并登录浏览器，或进入本地演示');
+    void runtime.auto.screen(); return snapshot();
+  });
+  post('/jobs/greet-selected', body => {
+    idle(); if (!runtime.ready()) throw new Error('请先打开并登录浏览器，或进入本地演示');
+    const ids = z.array(z.string()).min(1).max(50).parse(body.ids);
+    runtime.runner.queue(ids, true);
+    void runtime.runner.start(ids).catch(error => { runtime.store.event(null, 'error', (error as Error).message); runtime.runner.pause(); });
+    return snapshot();
+  });
+  post('/pause', () => { runtime.auto.stop(); runtime.runner.pause(); runtime.bridge.cancel(); return snapshot(); }, true);
+  post('/monitor', () => { idle(); if (!runtime.ready()) throw new Error('浏览器未连接，请先打开登录窗口或绑定扩展'); runtime.runner.monitor(); return snapshot(); });
+  post('/check', async () => { idle(); await runtime.runner.checkReplies(); return snapshot(); });
+  post('/resume', async body => { idle(); await runtime.runner.sendResume(z.string().parse(body.id)); return snapshot(); });
+  post('/reconcile', body => {
+    idle(); const input = z.object({ id: z.string(), state: z.enum(['waiting_reply', 'resume_sent', 'closed']), note: z.string().min(1).max(1000) }).parse(body);
+    runtime.store.reconcile(input.id, input.state, input.note); return snapshot();
+  });
+  post('/demo/reply', async body => {
+    idle(); if (runtime.mode !== 'demo' || !runtime.site) throw new Error('仅演示模式支持模拟回复');
+    const job = runtime.store.get(z.string().parse(body.id));
+    const key = job.url.match(/\/(demo-[\w-]+)\.html/)?.[1];
+    if (!key) throw new Error('不是演示岗位');
+    runtime.site.addReply(key, z.string().min(1).max(1000).parse(body.message));
+    await runtime.manager.exclusive(async () => {
+      const page = await runtime.manager.current();
+      if (page.url().includes(`bossId=${key}`)) await page.reload({ waitUntil: 'domcontentloaded' });
+    });
+    return { ok: true };
+  });
+  app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(400).json({ error: error.message }); });
+  return { app, runtime, token };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.BOSS_PORT || 3789);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('BOSS_PORT 必须为1024至65535的整数');
+  const dataDir = resolve(process.env.BOSS_DATA_DIR || join(root, 'data'));
+  const releaseLock = acquireInstanceLock(dataDir);
+  const { app, runtime } = createApp(dataDir);
+  const server = app.listen(port, '127.0.0.1', () => console.log(`BOSS 求职助手已启动：http://127.0.0.1:${port}\n先打开面板进入「本地演示」，或打开登录浏览器。`));
+  server.on('error', async error => { console.error(`启动失败：${error.message}`); await runtime.close(); releaseLock(); process.exitCode = 1; });
+  const close = async () => { server.close(); await runtime.close(); releaseLock(); process.exit(0); };
+  process.once('exit', releaseLock);
+  process.once('SIGINT', close); process.once('SIGTERM', close);
+}
