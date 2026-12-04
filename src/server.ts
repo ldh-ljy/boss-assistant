@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { Runtime } from './runtime.js';
 import { AiService } from './ai.js';
-import { jobUrl, bossPageUrl, districtsSchema } from './types.js';
+import { jobUrl, bossPageUrl, districtsSchema, type Config } from './types.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { filterIssues } from './filters.js';
 
@@ -68,7 +68,7 @@ export function createApp(dataDir = resolve(root, 'data')) {
     if (req.headers['x-session-token'] !== token) { res.status(403).json({ error: '会话已失效，请刷新本地面板' }); return; }
     next();
   });
-  const snapshot = () => ({ mode: runtime.mode, transport: runtime.transport, extension: runtime.bridge.status(), extensionFolder: join(root, 'extension'), switching: runtime.switching, config: runtime.store.config(), hasKey: !!ai.key, browser: runtime.browserStatus(), runner: runtime.runner.status(), auto: runtime.auto.status(), jobs: runtime.store.jobs(), candidateIds: runtime.runner.candidates().map(job => job.id), submittedIds: [...runtime.store.submittedIds()], events: runtime.store.events() });
+  const snapshot = () => ({ mode: runtime.mode, transport: runtime.transport, extension: runtime.bridge.status(), extensionFolder: join(root, 'extension'), switching: runtime.switching, config: runtime.store.config(), hasKey: !!ai.key, browser: runtime.browserStatus(), runner: runtime.runner.status(), auto: runtime.auto.status(), jobs: runtime.store.jobs(), candidateIds: runtime.auto.candidateIds(), submittedIds: [...runtime.store.submittedIds()], events: runtime.store.events() });
   const idle = () => { if (runtime.runner.busy || runtime.runner.running || runtime.auto.running || runtime.switching) throw new Error('请先暂停并等待当前操作结束'); };
   function post(path: string, action: (body: any) => Promise<unknown> | unknown, concurrent = false) {
     app.post(`/api${path}`, async (req, res) => {
@@ -89,23 +89,32 @@ export function createApp(dataDir = resolve(root, 'data')) {
   post('/browser', async body => { idle(); await runtime.launch(z.boolean().parse(body.headless)); return snapshot(); });
   post('/browser/close', async () => { idle(); runtime.runner.pause(); await runtime.manager.exclusive(() => runtime.activeBrowser.close()); return snapshot(); });
   post('/settings', body => {
-    idle(); runtime.runner.pause();
+    idle();
     const config = runtime.store.saveConfig(body.config);
+    runtime.runner.pause();
+    restoreJobsMatchingFilters(config);
     if (typeof body.apiKey === 'string' && body.apiKey.trim()) ai.key = body.apiKey.trim();
     if (body.clearKey === true) ai.key = '';
     return { config, hasKey: !!ai.key };
   });
-  post('/settings/districts', body => {
-    idle();
-    const { districts } = z.object({ districts: districtsSchema }).parse(body);
-    const config = runtime.store.saveConfig({ ...runtime.store.config(), districts });
+  function restoreJobsMatchingFilters(config: Config) {
     for (const job of runtime.store.jobs()) {
-      if (job.state === 'filtered' && job.gaps.some(reason => reason.startsWith('工作地址未匹配 ')) && !filterIssues(job, config).length) {
-        runtime.store.update(job.id, { state: 'draft', gaps: [], note: '符合新的区县条件，待选择' });
+      const hadAddressOrSalaryIssue = job.gaps.some(reason => /^(工作地址未匹配 |岗位标注薪资|岗位未标注明确的月薪区间|薪资格式无法核实)/.test(reason));
+      if (job.state === 'filtered' && hadAddressOrSalaryIssue && !filterIssues(job, config).length) {
+        runtime.store.update(job.id, { state: 'draft', gaps: [], note: '符合更新后的筛选条件，待选择' });
       }
     }
+  }
+  function saveSearchFilters(patch: Partial<Pick<Config, 'districts' | 'minSalaryK' | 'maxSalaryK'>>) {
+    idle();
+    const config = runtime.store.saveConfig({ ...runtime.store.config(), ...patch });
+    restoreJobsMatchingFilters(config);
     return snapshot();
-  });
+  }
+  post('/settings/districts', body => saveSearchFilters(z.object({ districts: districtsSchema }).parse(body)));
+  post('/settings/search-filters', body => saveSearchFilters(z.object({
+    districts: districtsSchema, minSalaryK: z.number(), maxSalaryK: z.number(),
+  }).parse(body)));
   post('/profile/import', async body => {
     idle();
     const input = z.object({ name: z.string().max(200), data: z.string().max(14_000_000) }).parse(body);
@@ -196,6 +205,8 @@ export function createApp(dataDir = resolve(root, 'data')) {
   post('/jobs/greet-selected', body => {
     idle(); if (!runtime.ready()) throw new Error('请先打开并登录浏览器，或进入本地演示');
     const ids = z.array(z.string()).min(1).max(50).parse(body.ids);
+    const visible = new Set(runtime.auto.candidateIds());
+    if (ids.some(id => !visible.has(id))) throw new Error('部分岗位已不在本次机会清单，请重新选择');
     runtime.runner.queue(ids, true);
     void runtime.runner.start(ids).catch(error => { runtime.store.event(null, 'error', (error as Error).message); runtime.runner.pause(); });
     return snapshot();

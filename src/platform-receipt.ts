@@ -1,3 +1,6 @@
+// The BOSS chat redirect can take longer than the usual page-state checks.
+export const PLATFORM_GREETING_CONFIRMATION_MS = 25_000;
+
 // Executed inside the page: keep this function self-contained and read-only.
 export function readPlatformReceipt(recipient: { company: string; recruiter: string }): string | false {
   if (!recipient.company || !recipient.recruiter) return false;

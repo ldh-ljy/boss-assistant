@@ -1,4 +1,4 @@
-import { readPlatformReceipt } from './platform-receipt.js';
+import { PLATFORM_GREETING_CONFIRMATION_MS, readPlatformReceipt } from './platform-receipt.js';
 import { searchUrls } from './search.js';
 import { filterIssues } from './filters.js';
 import type { Page, ElementHandle } from 'patchright-core';
@@ -215,7 +215,7 @@ export class PatchrightAdapter implements Adapter {
           return { chatUrl: page.url().includes('/web/geek/chat') ? page.url() : '', evidence: '聊天记录中已出现与预览一致的发出消息' };
         }
         return false;
-      }, 12000);
+      }, config.greetingMode === 'platform' ? PLATFORM_GREETING_CONFIRMATION_MS : 12_000);
       // Recipient identity is re-verified every time, including generic chat landing URLs.
       return { ...result, chatUrl: result.chatUrl || 'https://www.zhipin.com/web/geek/chat' };
     } catch (error) { throw new UncertainError(`开聊后需核查：${(error as Error).message}`); }

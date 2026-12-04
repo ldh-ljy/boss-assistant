@@ -77,7 +77,7 @@ test('default BOSS greeting works with new recruiter heading, whitespace keyword
     await manager.launch(true);
     await manager.context!.route('**/*', async route => {
       if (new URL(route.request().url()).pathname === '/sent') { sends++; await route.fulfill({ json: { ok: true } }); return; }
-      await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<h1 class="demo-title">Agent 开发</h1><p class="company-name">示例公司</p><div class="job-boss-info"><h2>杨女士\n<span>在线</span></h2></div><div class="job-sec-text">Agent 开发，长期正式岗位</div><button class="btn-startchat" onclick="greet()">立即沟通</button><script>async function greet(){await fetch('/sent');document.querySelector('button').textContent='继续沟通';document.body.insertAdjacentHTML('beforeend','<section class="dialog-container"><div>杨女士 · 示例公司 · 招聘者</div><span>已发送</span><div class="text">BOSS 中预先设置的招呼</div><textarea></textarea><button>发送</button></section>')}</script>` });
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<h1 class="demo-title">Agent 开发</h1><p class="company-name">示例公司</p><div class="job-boss-info"><h2>杨女士\n<span>在线</span></h2></div><div class="job-sec-text">Agent 开发，长期正式岗位</div><span class="salary">20-25K</span><button class="btn-startchat" onclick="greet()">立即沟通</button><script>async function greet(){await fetch('/sent');document.querySelector('button').textContent='继续沟通';document.body.insertAdjacentHTML('beforeend','<section class="dialog-container"><div>杨女士 · 示例公司 · 招聘者</div><span>已发送</span><div class="text">BOSS 中预先设置的招呼</div><textarea></textarea><button>发送</button></section>')}</script>` });
     });
     const url = 'https://www.zhipin.com/job_detail/platform-test.html';
     const fields = await adapter.inspect(url);
@@ -93,6 +93,41 @@ test('default BOSS greeting works with new recruiter heading, whitespace keyword
     assert.equal(await manager.page!.evaluate(readPlatformReceipt, { company: '其他公司', recruiter: '杨女士' }), false);
     await manager.page!.locator('.dialog-container span').evaluate(element => element.textContent = '待发送');
     assert.equal(await manager.page!.evaluate(readPlatformReceipt, { company: '示例公司', recruiter: '杨女士' }), false, 'draft text without a sent receipt is not success');
+  } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
+});
+
+test('Patchright verifies a delivered platform greeting after a slow chat redirect', { timeout: 35000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-slow-greeting-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  const config = () => store.config();
+  const adapter = new PatchrightAdapter(manager, config);
+  const runner = new Runner(store, adapter, config, fn => fn());
+  const url = 'https://www.zhipin.com/job_detail/slow-greeting.html';
+  let sends = 0;
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      if (new URL(route.request().url()).origin !== 'https://www.zhipin.com') {
+        await route.abort();
+        return;
+      }
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/sent') { sends++; await route.fulfill({ json: { ok: true } }); return; }
+      const body = path === '/web/geek/chat'
+        ? `<div class="chat-conversation"><div class="base-info">杨女士 · 示例公司</div>
+          <div class="message-item item-myself"><div class="message-content"><span class="text">平台默认招呼</span></div><span>送达</span></div></div>`
+        : `<div class="job-banner"><h1>Agent 开发</h1><span class="salary">20-25K</span></div><p class="company-name">示例公司</p>
+          <div class="job-boss-info"><h2>杨女士
+          <span>在线</span></h2></div><div class="job-sec-text">Agent 开发，长期正式岗位</div>
+          <a class="btn-startchat" href="#" onclick="greet();return false">立即沟通</a>
+          <script>async function greet(){await fetch('/sent');setTimeout(() => location.href='/web/geek/chat', 13500)}</script>`;
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    });
+    const job = store.add({ ...await adapter.inspect(url), url });
+    runner.queue([job.id]); await runner.start();
+    assert.equal(store.get(job.id).state, 'waiting_reply', store.get(job.id).note);
+    assert.equal(store.get(job.id).chatUrl, 'https://www.zhipin.com/web/geek/chat');
+    assert.equal(sends, 1);
   } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
 });
 

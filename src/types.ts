@@ -67,6 +67,7 @@ export type Selectors = Config['selectors'];
 export interface FilterIssue { rule: string; detail: string }
 export interface ScreenReport {
   startedAt: string;
+  reviewedJobIds?: string[];
   excluded: Array<{ jobId: string; issues: FilterIssue[] }>;
 }
 export type JobState = 'draft' | 'filtered' | 'queued' | 'greeting' | 'waiting_reply' | 'reply_review' | 'resume_ready' | 'sending_resume' | 'resume_sent' | 'closed' | 'review' | 'uncertain';

@@ -28,14 +28,15 @@ export function salaryIssues(salary: string, config: Pick<Config, 'minSalaryK' |
   const { minSalaryK, maxSalaryK } = config;
   if (!minSalaryK && !maxSalaryK) return [];
   const value = salary.normalize('NFKC').trim();
-  const notMonthly = /(?:\/|每|按)(?:年|天|日|周|小时|时)|年薪/.test(value);
-  const match = notMonthly ? null : value.match(/^(?:(\d+(?:\.\d+)?)\s*(k|万元?|元)?\s*[-–—~至到]\s*)?(\d+(?:\.\d+)?)\s*(k|万元?|元(?=\s*\/\s*月))/i);
+  const match = value.match(/^(?:月薪\s*)?(?:(\d+(?:\.\d+)?)\s*(k|万元?|元)?\s*[-–—~至到]\s*)?(\d+(?:\.\d+)?)\s*(k|万元?|元(?=\s*\/\s*月))(?:\s*(?:\/\s*月|每月))?(?:\s*·\s*\d+\s*薪)?$/i);
+  const unknown = { rule: '薪资无法核实', detail: '岗位未标注明确的月薪区间，无法核实是否在设定范围内' };
   if (!match) {
-    return minSalaryK ? [{ rule: '薪资无法核实', detail: '薪资格式无法核实，请人工确认后调整筛选条件' }] : [];
+    return [unknown];
   }
   const toK = (number: string, unit: string) => Number(number) * (unit.startsWith('万') ? 10 : unit === '元' ? 0.001 : 1);
   const lower = toK(match[1] || match[3], match[2] || match[4]);
   const upper = toK(match[3], match[4]);
+  if (lower > upper) return [unknown];
   const issues: FilterIssue[] = [];
   if (minSalaryK && lower < minSalaryK) {
     issues.push({ rule: '低于薪资下限', detail: `岗位标注薪资下限 ${lower}K，低于要求的 ${minSalaryK}K` });

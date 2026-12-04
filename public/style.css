@@ -20,3 +20,5 @@ main,.workspace,.work-grid>*,.settings-grid>*{min-width:0}@media(max-width:700px
 .report-entries{list-style:none;max-height:290px;overflow:auto;margin:0;padding:0;scrollbar-gutter:stable}
 .report-entries li{display:grid;gap:4px;padding:10px 12px;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .report-entries small,.report-entries li>span{color:var(--muted);font-size:12px}
+
+.filter-field{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.district-form .filter-help{flex-basis:100%}
