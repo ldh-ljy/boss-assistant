@@ -51,6 +51,7 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     await page.click('[data-action="demo"]');
     await page.waitForFunction(() => document.querySelector('#mode-notice')?.textContent?.includes('本地演示：'), { timeout: 20000 });
     assert.equal(await page.$$('.job-row').then(v => v.length), 3);
+    runtime.store.saveConfig({ ...runtime.store.config(), batchLimit: 2 });
     const demoHtml = runtime.site!.html.bind(runtime.site);
     const districtByPage: Record<string, string> = {
       '/job_detail/demo-python.html': '杭州·余杭区',
@@ -59,7 +60,7 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     };
     runtime.site!.html = pageUrl => demoHtml(pageUrl).replace('上海·徐汇区', districtByPage[pageUrl.pathname] || '上海·徐汇区');
     await page.type('#districts', '上城区');
-    await page.click('#district-form button');
+    await page.click('#search-filters-form button');
     await page.waitForFunction(() => document.querySelector('.candidate-summary')?.textContent?.includes('共 0 个岗位'));
     assert.deepEqual(runtime.store.config().districts, ['上城区']);
     await page.click('[data-action="screen"]');
@@ -67,7 +68,7 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     assert.ok(runtime.store.jobs().every(job => job.state === 'filtered'));
     assert.equal(await page.$$eval('[data-report-rule="区县不匹配"] li', rows => rows.length), 3);
     await page.$eval('#districts', el => (el as HTMLInputElement).value = '【余杭区，西湖区】');
-    await page.click('#district-form button');
+    await page.click('#search-filters-form button');
     await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 2);
     assert.deepEqual(runtime.store.config().districts, ['余杭区', '西湖区']);
     const previousScreen = await page.$eval('#screen-report', element => (element as HTMLElement).dataset.started);
@@ -78,11 +79,34 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     assert.ok(locations.some(location => location.includes('余杭区')));
     assert.ok(locations.some(location => location.includes('西湖区')));
     assert.equal(await page.$$eval('[data-report-rule="区县不匹配"] li', rows => rows.length), 1);
+    assert.equal(await page.$('.district-form input[type="number"]'), null);
+    await page.click('[data-view="settings"]');
+    await page.$eval('#min-salary', el => (el as HTMLInputElement).value = '18');
+    await page.$eval('#max-salary', el => (el as HTMLInputElement).value = '30');
+    await page.click('#settings-form button[type="submit"]');
+    await page.waitForFunction(() => document.querySelector('#toast')?.textContent === '设置已保存');
+    await page.click('[data-view="board"]');
+    await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 1);
+    assert.match(await page.$eval('.job-row .salary', el => el.textContent || ''), /18–28K/);
+    await page.click('[data-view="settings"]');
+    await page.$eval('#min-salary', el => (el as HTMLInputElement).value = '0');
+    const savedRange = page.waitForResponse(response => response.url().endsWith('/api/settings') && response.ok());
+    await page.click('#settings-form button[type="submit"]');
+    await savedRange;
+    await page.click('[data-view="board"]');
+    await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 2);
     await page.$eval('#districts', el => (el as HTMLInputElement).value = '');
-    await page.click('#district-form button');
+    await page.click('#search-filters-form button');
     await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 3);
     assert.match(await page.$eval('.job-activity', el => el.textContent || ''), /刚刚活跃/);
     assert.equal(runtime.site!.sent, 0, 'screening sends no greetings');
+    await page.click('[data-action="toggle-select-all"]');
+    assert.equal(await page.$$('input[data-check]:checked').then(rows => rows.length), 3);
+    assert.match(await page.$eval('.selection-count', el => el.textContent || ''), /请减少选中数量/);
+    assert.equal(await page.$eval('[data-action="greet-selected"]', el => (el as HTMLButtonElement).disabled), true);
+    await page.click('[data-action="toggle-select-all"]');
+    assert.equal(await page.$$('input[data-check]:checked').then(rows => rows.length), 0);
+    assert.equal(runtime.site!.sent, 0, 'selecting and clearing jobs sends no greetings');
     await page.click('.job-row');
     assert.ok(await page.$('#job-detail .detail-text'));
     const chosen = await page.$eval('.job-row input[type="checkbox"]', el => (el as HTMLInputElement).dataset.check!);
@@ -122,7 +146,7 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     await page.click('#profile'); await page.type('#profile', '补充真实经历');
     assert.equal(await page.$eval('#profile-confirmed', el => (el as HTMLInputElement).checked), false);
     await page.click('[data-view="board"]');
-    assert.equal(await page.$$('.job-row').then(v => v.length), 2);
+    assert.equal(await page.$$('.job-row').then(v => v.length), 1);
     await page.setViewport({ width: 390, height: 844 });
     await page.screenshot({ path: join(out, 'mobile.png'), fullPage: true });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

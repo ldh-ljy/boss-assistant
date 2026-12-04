@@ -29,6 +29,7 @@ export class Store {
   }
   saveConfig(value: unknown): Config {
     const result = configSchema.parse(value);
+    if (result.maxSalaryK > 0 && result.minSalaryK > result.maxSalaryK) throw new Error('月薪下限不能高于上限');
     this.db.prepare('INSERT INTO settings VALUES (1,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(JSON.stringify(result));
     return result;
   }

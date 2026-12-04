@@ -15,7 +15,7 @@ import { removeTestDir } from './helpers.js';
 function fixture() {
   const store = new Store(':memory:');
   store.saveConfig({ profile: '真实个人经历', profileConfirmed: true, resumeName: '简历.pdf' });
-  const job = store.add({ url: 'https://www.zhipin.com/job_detail/test.html', title: '工程师', company: '测试公司', recruiter: '张女士', description: 'Python', greeting: '您好' });
+  const job = store.add({ url: 'https://www.zhipin.com/job_detail/test.html', title: '工程师', company: '测试公司', recruiter: '张女士', description: 'Python', greeting: '您好', salary: '20-25K' });
   let greetings = 0, resumes = 0;
   let incoming: Incoming[] = [];
   const adapter: Adapter = {
@@ -64,16 +64,22 @@ test('district filtering uses the actual job address and excludes city-only or s
   } finally { f.store.close(); }
 });
 
-test('monthly salary ceiling checks the advertised upper end and includes exactly 30K', () => {
+test('monthly salary must be fully inside the configured range, including the endpoints', () => {
   const f = fixture();
   try {
-    const config = configSchema.parse({});
+    const config = configSchema.parse({ minSalaryK: 18, maxSalaryK: 30 });
     for (const salary of ['25-35K·14薪', '32K', '2.5-3.2万元/月', '３０－３１Ｋ']) {
       assert.match(filterIssues({ ...f.job, salary }, config).join(' '), /超过要求的 30K/);
     }
-    for (const salary of ['25-30K·14薪', '30K', '2.5-3万/月', '面议', '500-800元/天']) {
+    for (const salary of ['18-30K·14薪', '30K', '18K', '2.5-3万/月', '18000-30000元/月']) {
       assert.deepEqual(filterIssues({ ...f.job, salary }, config), []);
     }
+    assert.match(filterIssues({ ...f.job, salary: '15-25K' }, config).join(' '), /低于要求的 18K/);
+    for (const salary of ['面议', '500-800元/天', '30K起', '25-18K']) {
+      assert.match(filterIssues({ ...f.job, salary }, config).join(' '), /无法核实/);
+    }
+    assert.deepEqual(filterIssues({ ...f.job, salary: '面议' }, { ...config, minSalaryK: 0, maxSalaryK: 0 }), []);
+    assert.throws(() => f.store.saveConfig({ ...config, minSalaryK: 31 }), /下限不能高于上限/);
   } finally { f.store.close(); }
 });
 

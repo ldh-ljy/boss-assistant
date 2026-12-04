@@ -66,6 +66,12 @@ function screenReport(report) {
     ${rendered ? `<div class="report-grid">${rendered}</div>` : `<div class="empty">${state.auto.running ? '正在筛选岗位' : '本次没有过滤掉岗位'}</div>`}
   </section>`;
 }
+function salaryRangeLabel({ minSalaryK, maxSalaryK }) {
+  if (minSalaryK && maxSalaryK) return `月薪 ${minSalaryK}–${maxSalaryK}K`;
+  if (minSalaryK) return `月薪至少 ${minSalaryK}K`;
+  if (maxSalaryK) return `月薪最多 ${maxSalaryK}K`;
+  return '月薪不限';
+}
 function board() {
   const candidates = view === 'board';
   const submitted = new Set(state.submittedIds || []);
@@ -74,9 +80,11 @@ function board() {
     return state.candidateIds.includes(job.id);
   });
   const title = candidates ? '符合条件的岗位' : '已打招呼岗位';
-  const emptyMessage = candidates ? '暂无符合条件的岗位。点击「搜索并筛选」开始查找。'
+  const emptyMessage = candidates ? state.auto.running ? '正在查找本次结果…' : '暂无符合条件的岗位。点击「搜索并筛选」开始查找。'
     : '暂无已打招呼岗位。招呼确认发送后会显示在这里。';
   const busy = state.auto.running || state.runner.running || state.runner.busy;
+  const allSelected = jobs.length > 0 && jobs.every(job => checked.has(job.id));
+  const aboveLimit = checked.size > state.config.batchLimit;
   const rows = jobs.map(job => `<article class="job-row ${!candidates ? 'reply-row' : ''} ${job.id === selected ? 'selected' : ''}" data-select="${esc(job.id)}" tabindex="0">
     ${!candidates ? '' : `<input type="checkbox" aria-label="选择 ${esc(job.title)}" data-check="${esc(job.id)}" ${checked.has(job.id) ? 'checked' : ''}>`}
     <div><div class="job-title">${esc(job.title)}</div><div class="job-company">${esc([job.company, job.recruiter, job.workAddress || job.location].filter(Boolean).join(' · '))}</div><div class="job-meta"><span class="salary">${esc(job.salary || '薪资未标注')}</span>${!candidates ? '' : `<span class="job-activity">HR 最近活跃：${esc(activityLabel(job) || '未标注')}</span>`}</div></div>
@@ -84,10 +92,14 @@ function board() {
   </article>${candidates && job.id === selected ? `<div class="candidate-detail" id="job-detail">${detail()}</div>` : ''}`).join('');
   const controls = !candidates
     ? `<div class="button-row"><button class="button secondary small" data-action="check">检查回复</button><button class="button secondary small" data-action="monitor">开启回复监听</button><button class="button ghost small" data-action="pause">暂停</button></div>`
-    : `<div class="button-row"><button class="button secondary small" data-action="screen" ${busy ? 'disabled' : ''}>搜索并筛选</button><button class="button primary small" data-action="greet-selected" ${busy || !checked.size || checked.size > state.config.batchLimit ? 'disabled' : ''}>给选中岗位打招呼</button>${busy ? '<button class="button danger small" data-action="pause">暂停</button>' : ''}</div>`;
+    : `<div class="button-row"><button class="button secondary small" data-action="screen" ${busy ? 'disabled' : ''}>搜索并筛选</button><button class="button primary small" data-action="greet-selected" ${busy || !checked.size || aboveLimit ? 'disabled' : ''}>给选中岗位打招呼</button>${busy ? '<button class="button danger small" data-action="pause">暂停</button>' : ''}</div>`;
   const list = `<section class="panel"><div class="panel-heading"><h2>${title}</h2>${controls}</div>
-    ${!candidates ? '' : `<div class="toolbar candidate-summary"><span role="status">${state.auto.phase === 'ready' ? `筛选完成 · 共 ${jobs.length} 个岗位` : state.auto.phase === 'idle' ? `共 ${jobs.length} 个岗位` : esc(state.auto.message)}</span><span class="candidate-actions">${state.config.maxSalaryK ? `<span>月薪上限 ${state.config.maxSalaryK}K</span>` : ''}${state.auto.report ? `<a href="#screen-report">本次过滤 ${state.auto.report.excluded.length} 个</a>` : ''}<span>已选 ${checked.size} 个 · 每次最多 ${state.config.batchLimit} 个</span></span></div>`}
-    ${!candidates ? '' : `<form id="district-form" class="toolbar district-form"><label for="districts">区县</label><input id="districts" type="text" value="${esc((state.config.districts || []).join('，'))}" placeholder="余杭区，西湖区" aria-describedby="district-help"><button class="button secondary small" type="submit" ${busy ? 'disabled' : ''}>应用</button><small id="district-help" class="muted">多个区县用逗号分隔，匹配任一区县即可。留空不限。</small></form>`}
+    ${!candidates ? '' : `<div class="toolbar candidate-summary"><span role="status">${state.auto.phase === 'ready' ? `筛选完成 · 共 ${jobs.length} 个岗位` : state.auto.phase === 'idle' ? `共 ${jobs.length} 个岗位` : esc(state.auto.message)}</span><div class="candidate-actions"><span>${salaryRangeLabel(state.config)}</span>${state.auto.report ? `<a href="#screen-report">本次过滤 ${state.auto.report.excluded.length} 个</a>` : ''}<button type="button" class="button secondary small" data-action="toggle-select-all" ${busy || !jobs.length ? 'disabled' : ''}>${allSelected ? '取消全选' : '全选岗位'}</button><span class="selection-count" role="status">已选 ${checked.size} 个 · 每次最多 ${state.config.batchLimit} 个${aboveLimit ? '，请减少选中数量' : ''}</span></div></div>`}
+    ${!candidates ? '' : `<form id="search-filters-form" class="toolbar district-form">
+      <div class="filter-field"><label for="districts">区县</label><input id="districts" type="text" value="${esc(state.config.districts.join('，'))}" placeholder="余杭区，西湖区" aria-describedby="district-help"></div>
+      <button class="button secondary small" type="submit" ${busy ? 'disabled' : ''}>应用</button>
+      <small id="district-help" class="muted filter-help">多个区县用逗号分隔，留空表示不限。</small>
+    </form>`}
     <div class="job-list">${rows || `<div class="empty">${emptyMessage}</div>`}</div></section>`;
   return !candidates ? `<div class="work-grid">${list}<section class="panel detail-panel" id="job-detail">${detail()}</section></div>` : list + (state.auto.report ? screenReport(state.auto.report) : '');
 }
@@ -130,7 +142,7 @@ function renderContent() {
     $('label[for="batch-limit"]').textContent = '本次自动联系上限';
     $('label[for="resume-name"]').insertAdjacentHTML('beforebegin', `<label for="auto-scan-limit">一键投递：最多读取 JD 数量</label><input id="auto-scan-limit" type="number" min="1" max="200" value="${state.config.autoScanLimit}"><div class="field-help">达到扫描或联系上限后停止找新岗位，继续监听已联系 HR 的回复；不会自动无限翻页。</div>`);
 
-    $('label[for="excludes"]').insertAdjacentHTML('beforebegin', `<div class="form-row"><div><label for="cities">目标城市</label><input id="cities" type="text" value="${esc(state.config.cities.join('，'))}" placeholder="上海，杭州；留空不限"></div><div><label for="min-salary">岗位月薪下限 / K</label><input id="min-salary" type="number" min="0" max="500" step="0.5" value="${state.config.minSalaryK}"></div></div><label for="max-salary">岗位月薪上限 / K</label><input id="max-salary" type="number" min="0" max="500" step="0.5" value="${state.config.maxSalaryK}"><div class="field-help">按岗位标注的区间上限筛选。填 0 表示不限。</div>`);
+    $('label[for="excludes"]').insertAdjacentHTML('beforebegin', `<label for="cities">目标城市</label><input id="cities" type="text" value="${esc(state.config.cities.join('，'))}" placeholder="上海，杭州；留空不限"><div class="form-row" role="group" aria-label="月薪范围"><div><label for="min-salary">岗位月薪下限 / K</label><input id="min-salary" type="number" min="0" max="500" step="0.5" value="${state.config.minSalaryK}"></div><div><label for="max-salary">岗位月薪上限 / K</label><input id="max-salary" type="number" min="0" max="500" step="0.5" value="${state.config.maxSalaryK}"></div></div><div class="field-help">岗位标注的月薪区间需完整落在设置范围内。填 0 表示该端不限。</div>`);
   }
   if (view === 'settings') {
     $('label[for="jd-excludes"]').insertAdjacentHTML('beforebegin', `<label for="max-inactive-days">招聘者不活跃过滤（天）</label><input id="max-inactive-days" type="number" min="0" max="365" value="${state.config.maxInactiveDays}"><div class="field-help">默认跳过 7 天及以上未活跃的招聘者，0 表示关闭。BOSS 未显示活跃状态时保留岗位。</div>`);
@@ -189,7 +201,10 @@ async function action(name, id) {
       case 'headless': await api('/browser', { headless: true }); toast('已使用同一专用用户目录重启为无头模式。'); break;
       case 'close-browser': await api('/browser/close', {}); toast('浏览器已关闭'); break;
       case 'reset-job': await api('/jobs/reset', { id }); toast('已返回草稿，请重新核对。'); break;
-      case 'screen': checked.clear(); selected = ''; await api('/jobs/screen', {}); toast('正在搜索并筛选岗位'); break;
+      case 'screen':
+        state = await api('/jobs/screen', {});
+        checked.clear(); selected = ''; renderContent();
+        toast('正在搜索并筛选岗位'); break;
       case 'greet-selected': await api('/jobs/greet-selected', { ids: [...checked] }); checked.clear(); selected = ''; toast('正在给选中岗位打招呼，成功后可在「已打招呼」查看'); break;
       case 'monitor': await api('/monitor', {}); toast('回复监听已开启'); break;
       case 'check': await api('/check', {}); toast('回复检查结束，请查看待办或操作记录。'); break;
@@ -216,6 +231,14 @@ async function action(name, id) {
 }
 document.addEventListener('click', event => {
   const nav = event.target.closest('[data-view]'); if (nav) { navigate(nav.dataset.view); return; }
+  if (event.target.closest('[data-action="toggle-select-all"]')) {
+    if (pending || view !== 'board') return;
+    const ids = state.candidateIds;
+    checked = ids.every(id => checked.has(id)) ? new Set() : new Set(ids);
+    renderContent();
+    $('[data-action="toggle-select-all"]')?.focus({ preventScroll: true });
+    return;
+  }
   const button = event.target.closest('[data-action]'); if (button) { action(button.dataset.action, button.dataset.id).catch(error => toast(error.message, true)); return; }
   const row = event.target.closest('[data-select]');
   if (row && !event.target.matches('input')) { selected = selected === row.dataset.select ? '' : row.dataset.select; renderContent(); }
@@ -241,10 +264,10 @@ document.addEventListener('submit', async event => {
   try {
     switch (event.target.id) {
       case 'import-form': await api('/jobs/import', { urls: $('#job-urls').value.split(/\s+/).filter(Boolean) }); $('#import-dialog').close(); $('#job-urls').value = ''; await refresh(false); renderContent(); toast('链接已加入清单，请读取详情。'); break;
-      case 'district-form': {
+      case 'search-filters-form': {
         state = await api('/settings/districts', { districts: $('#districts').value });
         checked.clear(); selected = ''; await refresh(false); renderContent();
-        toast(state.config.districts.length ? `已应用 ${state.config.districts.length} 个区县，可点击「搜索并筛选」查找岗位` : '已取消区县限制');
+        toast('筛选条件已应用，可点击「搜索并筛选」查找岗位');
         break;
       }
       case 'settings-form': {

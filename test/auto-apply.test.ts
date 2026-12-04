@@ -11,7 +11,7 @@ function fixture() {
   const store = new Store(':memory:');
   store.saveConfig({ profile: 'Python 项目经历', profileConfirmed: true, keywords: ['Python'], batchLimit: 1, autoScanLimit: 10 });
   const calls = { greeted: [] as string[], analyzed: [] as string[] };
-  const detail = (key: string): Partial<Job> => ({ title: 'Python 工程师', company: `公司-${key}`, recruiter: '王女士', description: `Python 开发 ${['短期', '外派', '驻场'][Number(key)] || '长期正式岗位'}` });
+  const detail = (key: string): Partial<Job> => ({ title: 'Python 工程师', company: `公司-${key}`, recruiter: '王女士', salary: '20-28K', description: `Python 开发 ${['短期', '外派', '驻场'][Number(key)] || '长期正式岗位'}` });
   const adapter: Adapter = {
     async discover() { return ['0', '1', '2', '3', '4'].map(key => ({ url: `https://www.zhipin.com/job_detail/${key}.html` })); },
     async inspect(url) { return detail(url!.match(/\/(\w+)\.html/)![1]); },
@@ -58,6 +58,27 @@ test('each screening reports only the exclusions from that run and keeps every m
     assert.equal(f.auto.status().report?.excluded.length, 1);
     assert.equal(f.store.get(f.auto.status().report!.excluded[0].jobId).url, 'https://www.zhipin.com/job_detail/4.html');
     assert.deepEqual(f.calls.greeted, []);
+  } finally { f.close(); }
+});
+
+test('starting a new search clears the earlier candidate list before the browser returns results', async () => {
+  const f = fixture();
+  try {
+    await f.auto.screen();
+    assert.equal(f.auto.candidateIds().length, 2);
+    const url = 'https://www.zhipin.com/job_detail/4.html';
+    let release!: () => void;
+    f.adapter.discover = async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return [{ url }];
+    };
+    const scan = f.auto.screen();
+    assert.deepEqual(f.auto.candidateIds(), []);
+    assert.deepEqual(f.store.screenReport()?.reviewedJobIds, []);
+    release(); await scan;
+    const reloaded = new AutoApply(f.store, f.adapter, f.runner, () => f.store.config(), fn => fn());
+    assert.deepEqual(reloaded.candidateIds().map(id => f.store.get(id).url), [url]);
+    assert.ok(f.store.jobs().some(job => job.url.endsWith('/3.html')));
   } finally { f.close(); }
 });
 

@@ -17,6 +17,13 @@ export class AutoApply {
     if (!this.running && this.progress.phase === 'monitoring' && !this.runner.monitoring) { this.progress.phase = 'paused'; this.progress.message = '回复监听已停止，请查看操作记录后重新开启'; }
     return { running: this.running, ...this.progress, report: this.report };
   }
+  candidateIds() {
+    const reviewed = this.report?.reviewedJobIds;
+    const jobs = this.runner.candidates();
+    if (!reviewed) return jobs.map(job => job.id);
+    const reviewedIds = new Set(reviewed);
+    return jobs.filter(job => reviewedIds.has(job.id)).map(job => job.id);
+  }
   stop() { this.stopped = true; this.runner.pause(); if (this.running || this.progress.phase === 'monitoring') { this.progress.phase = 'paused'; this.progress.message = this.running ? '已请求暂停，正在结束当前操作' : '一键投递与回复监听已暂停'; } }
   private checkpoint = () => { if (this.stopped) throw new PausedError('一键投递已暂停'); };
   start(analyze: Analyze) { return this.begin(analyze); }
@@ -28,9 +35,10 @@ export class AutoApply {
     if (!this.adapter.discover) throw new Error('当前通道不支持一键搜索，请切换 Patchright');
     searchUrls(config); // Validate all search inputs before any external action.
     if (analyze && config.autoResume && !config.resumeName.trim()) throw new Error('已开启自动发简历，请先填写附件完整文件名');
+    this.report = { startedAt: new Date().toISOString(), reviewedJobIds: [], excluded: [] };
+    this.store.saveScreenReport(this.report);
     this.runner.pause();
     this.stopped = false; this.running = true;
-    this.report = { startedAt: new Date().toISOString(), excluded: [] };
     this.progress = { phase: 'searching', scanned: 0, skipped: 0, greeted: 0, message: '正在按城市和关键词搜索岗位' };
     this.store.event(null, 'auto_started', `搜索筛选：最多扫描 ${config.autoScanLimit} 个岗位`);
     this.done = this.run(config, analyze); return this.done;
@@ -71,6 +79,7 @@ export class AutoApply {
         if (duplicate) { this.skip(job, [{ rule: '重复联系人', detail: '已有同公司、同招聘者联系记录' }]); continue; }
         if (!analyze) {
           this.store.update(job.id, { state: 'draft', gaps: [], note: '符合筛选条件，待选择' });
+          this.report?.reviewedJobIds?.push(job.id);
           qualified++;
           continue;
         }
@@ -110,6 +119,7 @@ export class AutoApply {
     this.report?.excluded.push({ jobId, issues });
   }
   private skip(job: Job, issues: FilterIssue[]) {
+    this.report?.reviewedJobIds?.push(job.id);
     this.recordExclusion(job.id, issues);
     const gaps = issues.map(issue => issue.detail);
     const note = gaps.join('；');
