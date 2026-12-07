@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -48,9 +49,16 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     await page.setViewport({ width: 1440, height: 1080 });
     await page.goto(url, { waitUntil: 'networkidle0' });
     await page.waitForSelector('[data-action="screen"]');
+    assert.equal(await page.$('[data-view="diagnostics"], [data-view="extension"], .browser-strip'), null);
+    assert.equal(await page.$eval('#login-button', button => (button as HTMLButtonElement).hidden), false);
     await page.click('[data-action="demo"]');
     await page.waitForFunction(() => document.querySelector('#mode-notice')?.textContent?.includes('本地演示：'), { timeout: 20000 });
     assert.equal(await page.$$('.job-row').then(v => v.length), 3);
+    const timelineToggle = '[data-action="toggle-timeline"]';
+    await page.click('[data-view="history"]');
+    await page.waitForSelector('#history-timeline', { visible: true });
+    assert.equal(await page.$(timelineToggle), null, 'short history needs no toggle');
+    await page.click('[data-view="board"]');
     runtime.store.saveConfig({ ...runtime.store.config(), batchLimit: 2 });
     const demoHtml = runtime.site!.html.bind(runtime.site);
     const districtByPage: Record<string, string> = {
@@ -81,20 +89,55 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     assert.equal(await page.$$eval('[data-report-rule="区县不匹配"] li', rows => rows.length), 1);
     assert.equal(await page.$('.district-form input[type="number"]'), null);
     await page.click('[data-view="settings"]');
-    await page.$eval('#min-salary', el => (el as HTMLInputElement).value = '18');
-    await page.$eval('#max-salary', el => (el as HTMLInputElement).value = '30');
-    await page.click('#settings-form button[type="submit"]');
-    await page.waitForFunction(() => document.querySelector('#toast')?.textContent === '设置已保存');
+    await page.waitForSelector('#settings-form');
+    assert.equal(await page.$('#settings-form button[type="submit"]'), null);
+    await page.$eval('#min-salary', el => {
+      (el as HTMLInputElement).value = '35';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.waitForFunction(() => document.querySelector('#settings-status')?.textContent?.includes('保存失败'));
+    await page.click('[data-view="history"]');
+    await page.waitForFunction(() => document.querySelector('#page-title')?.textContent === '操作记录', { timeout: 3000 });
+    const timelineRows = '#history-timeline .timeline-row';
+    await page.waitForSelector('[data-action="export"]', { visible: true });
+    for (let i = 1; i <= 105; i++) runtime.store.event(null, 'screen_test', `测试记录 ${i}`);
+    await page.waitForFunction(() => document.querySelector('#history-timeline .timeline-row span')?.textContent === '测试记录 105');
+    assert.equal(await page.$eval(timelineToggle, button => button.textContent), '更多');
+    assert.deepEqual(await page.$$eval(`${timelineRows} span`, rows => rows.map(row => row.textContent)), Array.from({ length: 10 }, (_, i) => `测试记录 ${105 - i}`));
+    const toggleBelowRows = () => page.$eval(timelineToggle, button =>
+      button.getBoundingClientRect().top >= document.querySelector('#history-timeline .timeline-row:last-child')!.getBoundingClientRect().bottom);
+    assert.equal(await toggleBelowRows(), true);
+    await page.click(timelineToggle);
+    assert.equal(await page.$eval(timelineToggle, button => button.getAttribute('aria-expanded')), 'true');
+    assert.equal(await page.$$(timelineRows).then(rows => rows.length), 100);
+    assert.equal(await toggleBelowRows(), true);
+    runtime.store.event(null, 'screen_test', '展开期间新增的操作');
+    await page.waitForFunction(() => document.querySelector('#history-timeline .timeline-row span')?.textContent === '展开期间新增的操作');
+    assert.equal(await page.$$(timelineRows).then(rows => rows.length), 100);
+    assert.equal(await page.$eval(timelineToggle, button => button === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    assert.equal(await page.$eval(timelineToggle, button => button.getAttribute('aria-expanded')), 'false');
+    assert.equal(await page.$$(timelineRows).then(rows => rows.length), 10);
+    assert.equal(runtime.store.config().minSalaryK, 0, 'invalid range is not saved');
+    await page.click('[data-view="settings"]');
+    await page.waitForSelector('#min-salary');
+    assert.equal(await page.$eval('#min-salary', el => (el as HTMLInputElement).value), '35', 'unsaved edit survives navigation');
+    await page.$eval('#min-salary', el => {
+      (el as HTMLInputElement).value = '18';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存');
     await page.click('[data-view="board"]');
     await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 1);
     assert.match(await page.$eval('.job-row .salary', el => el.textContent || ''), /18–28K/);
     await page.click('[data-view="settings"]');
-    await page.$eval('#min-salary', el => (el as HTMLInputElement).value = '0');
-    const savedRange = page.waitForResponse(response => response.url().endsWith('/api/settings') && response.ok());
-    await page.click('#settings-form button[type="submit"]');
-    await savedRange;
+    await page.$eval('#min-salary', el => {
+      (el as HTMLInputElement).value = '0';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await page.click('[data-view="board"]');
     await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 2);
+    assert.equal(runtime.store.config().minSalaryK, 0);
     await page.$eval('#districts', el => (el as HTMLInputElement).value = '');
     await page.click('#search-filters-form button');
     await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 3);
@@ -145,13 +188,161 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     assert.equal(await page.$eval('#jd-excludes', el => (el as HTMLInputElement).value), '短期，外派，驻场');
     await page.click('#profile'); await page.type('#profile', '补充真实经历');
     assert.equal(await page.$eval('#profile-confirmed', el => (el as HTMLInputElement).checked), false);
+    const profileSaved = page.waitForResponse(response => response.url().endsWith('/api/settings') && response.ok());
     await page.click('[data-view="board"]');
-    assert.equal(await page.$$('.job-row').then(v => v.length), 1);
+    await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 1);
+    await profileSaved;
+    assert.match(runtime.store.config().profile, /补充真实经历/);
+    await page.reload({ waitUntil: 'networkidle0' });
+    await page.click('[data-view="settings"]');
+    await page.waitForSelector('#profile');
+    assert.match(await page.$eval('#profile', el => (el as HTMLTextAreaElement).value), /补充真实经历/);
+    await page.click('[data-view="board"]');
+    await page.waitForSelector('.job-row');
     await page.setViewport({ width: 390, height: 844 });
     await page.screenshot({ path: join(out, 'mobile.png'), fullPage: true });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
+});
+test('settings autosave preserves drafts, ignores inactive Agent fields and retries a busy service', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-settings-'));
+  const { app, runtime } = createApp(dir);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: 'networkidle0' });
+    const settings = '[data-view="settings"]';
+    const waitSaved = () => page.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存', { timeout: 5000 });
+
+    await page.click(settings);
+    await page.waitForSelector('#max-salary');
+    await page.click('#max-salary');
+    await page.keyboard.down('Control');
+    await page.keyboard.press('A');
+    await page.keyboard.up('Control');
+    await page.keyboard.press('Backspace');
+    assert.equal(await page.$eval('#max-salary', input => (input as HTMLInputElement).value), '');
+    await page.waitForFunction(() => /请/.test(document.querySelector('#settings-status')?.textContent || ''), { timeout: 2000 });
+    assert.equal(runtime.store.config().maxSalaryK, 30, 'an empty salary field must not disable the filter');
+    await page.type('#max-salary', '28');
+    await waitSaved();
+    assert.equal(runtime.store.config().maxSalaryK, 28);
+
+    await page.select('#recruiting-email-provider', 'http');
+    await page.type('#recruiting-agent-url', 'invalid-url');
+    await page.select('#recruiting-email-provider', 'claude');
+    await waitSaved();
+    assert.equal(runtime.store.config().recruitingEmailProvider, 'claude');
+    assert.equal(runtime.store.config().recruitingEmailAgentUrl, '');
+
+    runtime.runner.busy = true;
+    const blocked = page.waitForResponse(response => response.url() === url + '/api/settings');
+    await page.type('#keywords', 'TypeScript');
+    assert.equal((await blocked).status(), 409);
+    await page.waitForFunction(() => document.querySelector('#settings-status')?.textContent?.includes('重试'), { timeout: 2000 });
+    await page.click('[data-view="history"]');
+    await page.waitForFunction(() => document.querySelector('#page-title')?.textContent === '操作记录');
+    await page.click(settings);
+    runtime.runner.busy = false;
+    await waitSaved();
+    assert.ok(runtime.store.config().keywords.some(keyword => keyword.includes('TypeScript')));
+    await page.reload({ waitUntil: 'networkidle0' });
+    await page.click(settings);
+    await page.waitForSelector('#max-salary');
+    assert.equal(await page.$eval('#max-salary', input => (input as HTMLInputElement).value), '28');
+    assert.equal(await page.$eval('#recruiting-email-provider', select => (select as HTMLSelectElement).value), 'claude');
+  } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
+});
+
+test('recruiting email Agent looks up visible jobs, validates evidence and reuses cached results', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-recruiting-agent-'));
+  const { app, runtime, token } = createApp(dir);
+  const submitted: unknown[] = [];
+  const auth: Array<string | undefined> = [];
+  const agent = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString()) as {
+      companies: { ref: number; company: string; jobs: { ref: number; title: string }[] }[];
+    };
+    submitted.push(body);
+    auth.push(request.headers.authorization);
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ companies: body.companies.map(company => ({
+      ref: company.ref,
+      officialDomain: company.company === '示例科技' ? 'example.com' : null,
+      companyEmail: company.company === '示例科技'
+        ? { email: 'careers@example.com', sourceUrl: 'https://example.com/careers', evidence: '人才招聘：careers@example.com' }
+        : null,
+      jobEmails: company.jobs.filter(job => job.title === '后端工程师').map(job => ({
+        ref: job.ref, email: 'engineering@example.com',
+        sourceUrl: submitted.length === 1 ? 'https://example.com.invalid/backend' : 'https://jobs.example.com/backend',
+        evidence: '后端工程师投递：engineering@example.com',
+      })),
+    })) }));
+  });
+  agent.listen(0, '127.0.0.1');
+  const server = app.listen(0, '127.0.0.1');
+  await Promise.all([agent, server].map(instance => new Promise<void>(resolve => instance.once('listening', resolve))));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const agentUrl = `http://127.0.0.1:${(agent.address() as { port: number }).port}/recruiting-email`;
+  const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    const common = { company: '示例科技', recruiter: '仅限本地', description: '长期岗位内部详情', location: '杭州·余杭区', salary: '20-25K' };
+    const add = (key: string, title: string, fields = {}) => runtime.real.add({ ...common, ...fields, title, url: `https://www.zhipin.com/job_detail/${key}.html` });
+    const backend = add('backend', '后端工程师');
+    const qa = add('qa', '测试工程师');
+    const missing = add('missing', '数据工程师', { company: '另一家公司' });
+    const excluded = add('excluded', '超出薪资', { salary: '35K' });
+    const headers = { 'X-Session-Token': token, 'Content-Type': 'application/json' };
+    const assertExcluded = await fetch(url + '/api/jobs/recruiting-email', {
+      method: 'POST', headers, body: JSON.stringify({ ids: [excluded.id] }),
+    });
+    assert.equal(assertExcluded.status, 400);
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: 'networkidle0' });
+    await page.click('[data-action="lookup-recruiting-email"]');
+    await page.waitForSelector('#recruiting-agent-url');
+    await page.type('#recruiting-agent-url', agentUrl);
+    await page.type('#recruiting-agent-token', 'fixture-agent-token');
+    await page.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存');
+    await page.click('[data-view="board"]');
+    await page.waitForSelector('[data-action="lookup-recruiting-email"]');
+    await page.click('[data-action="lookup-recruiting-email"]');
+    await page.waitForFunction(() => document.querySelector('.email-lookup-status')?.textContent?.includes('缺少匹配的官方网址'));
+    assert.equal(runtime.real.recruitingEmails().size, 0);
+    await page.click('[data-action="lookup-recruiting-email"]');
+    await page.waitForFunction(() => document.querySelector('.email-lookup-status')?.textContent?.includes('3/3'));
+    assert.equal(auth[1], 'Bearer fixture-agent-token');
+    assert.deepEqual(submitted[1], { companies: [
+      { ref: 0, company: '另一家公司', city: '杭州', jobs: [{ ref: 0, title: '数据工程师' }] },
+      { ref: 1, company: '示例科技', city: '杭州', jobs: [{ ref: 0, title: '测试工程师' }, { ref: 1, title: '后端工程师' }] },
+    ] });
+    assert.match(await page.$eval(`[data-select="${backend.id}"] .recruiting-email`, el => el.textContent || ''), /岗位投递邮箱.*engineering@example\.com/s);
+    assert.match(await page.$eval(`[data-select="${qa.id}"] .recruiting-email`, el => el.textContent || ''), /公司通用招聘邮箱.*careers@example\.com/s);
+    assert.match(await page.$eval(`[data-select="${missing.id}"] .recruiting-email`, el => el.textContent || ''), /未找到/);
+    await page.$eval(`[data-select="${backend.id}"] .job-title`, element => (element as HTMLElement).click());
+    await page.waitForSelector('#job-detail .recruiting-email', { timeout: 5000 });
+    assert.match(await page.$eval('#job-detail .recruiting-email', el => el.textContent || ''), /后端工程师投递/);
+    const again = page.waitForResponse(response => response.url().endsWith('/api/jobs/recruiting-email') && response.ok(), { timeout: 5000 });
+    await page.$eval('[data-action="lookup-recruiting-email"]', button => (button as HTMLButtonElement).click());
+    await again;
+    assert.equal(submitted.length, 2);
+    assert.equal(runtime.real.events().filter(event => ['greeted', 'resume_sent'].includes(String(event.kind))).length, 0);
+    const snapshot = await (await fetch(url + '/api/state', { headers })).text();
+    assert.equal(snapshot.includes('fixture-agent-token'), false);
+    await page.setViewport({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  } finally {
+    await browser.close();
+    await runtime.close();
+    await Promise.all([agent, server].map(instance => new Promise<void>(resolve => instance.close(() => resolve()))));
+    removeTestDir(dir);
+  }
 });
 test('compatible browser mode runs through debugger statements and reports a top-level blank redirect', { timeout: 30000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'boss-compatible-')); const manager = new BrowserManager(dir);

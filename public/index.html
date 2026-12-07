@@ -10,31 +10,26 @@
 <body>
   <div class="app-shell">
     <aside class="sidebar">
-      <a class="brand" href="/" aria-label="向前求职助手首页"><span class="brand-mark">↗</span><span>向前<small>求职助手 / LOCAL</small></span></a>
-      <div class="nav-label">工作空间</div>
+      <a class="brand" href="/" aria-label="向前求职助手首页"><span class="brand-mark" aria-hidden="true">↗</span><span>向前<small>求职助手</small></span></a>
       <nav aria-label="主导航">
         <button class="nav-item active" data-view="board"><span>▦</span>投递工作台<i id="nav-count">0</i></button>
         <button class="nav-item" data-view="submitted"><span>✓</span>已打招呼<i id="submitted-count">0</i></button>
         <button class="nav-item" data-view="history"><span>◷</span>操作记录</button>
         <button class="nav-item" data-view="settings"><span>⚙</span>求职与 AI 设置</button>
-        <button class="nav-item" data-view="extension"><span>↔</span>浏览器连接</button>
-        <button class="nav-item" data-view="diagnostics"><span>⌘</span>页面适配</button>
       </nav>
-      <div class="sidebar-bottom"><div class="local-label"><span class="dot"></span>数据保存在本机</div><p>一次认真沟通，<br>向下一份工作靠近。</p><span class="version">LOCAL ASSISTANT · v0.2</span></div>
+      <div class="sidebar-bottom"><div class="local-label"><span class="dot"></span>数据保存在本机</div></div>
     </aside>
     <main>
       <header class="topbar"><div class="breadcrumb">我的求职空间 <span>/</span> <b id="page-label">投递工作台</b></div><div class="top-status"><span id="connection-status" class="status-chip">连接本地服务…</span><button class="text-button" data-action="refresh" aria-label="刷新状态">↻ 刷新</button></div></header>
       <div class="workspace">
-        <section class="page-intro"><div><div class="eyebrow">A LITTLE CLOSER, EVERY DAY</div><h1 id="page-title">机会清单</h1><p id="page-description">查看符合筛选条件的岗位，选择要联系的招聘者。</p></div><button class="button secondary" data-action="demo" id="mode-button">体验本地演示 ↗</button></section>
+        <section class="page-intro"><div><h1 id="page-title">机会清单</h1><p id="page-description">筛选岗位，查看详情并选择要联系的招聘者。</p></div><div class="button-row"><button class="button primary" data-action="visible" id="login-button" hidden>登录 BOSS</button><button class="button ghost" data-action="demo" id="mode-button">体验本地演示</button></div></section>
         <div id="mode-notice" class="notice" role="status"></div>
-        <section class="browser-strip" aria-label="浏览器控制"><div class="browser-indicator"><span class="browser-icon">◎</span><div><strong id="browser-label">Patchright 浏览器未启动</strong><small id="browser-description">请打开可见窗口，正常登录 BOSS。</small></div></div><div class="button-row"><button class="button secondary small" data-view="extension">连接设置</button><button class="button secondary small" data-action="visible">打开登录窗口</button><button class="button secondary small" data-action="headless">切换无头模式</button><button class="button ghost small" data-action="close-browser">关闭浏览器</button></div></section>
         <div id="content"></div>
       </div>
     </main>
   </div>
   <dialog id="import-dialog"><form id="import-form"><div class="dialog-heading"><h2>添加候选职位</h2><button type="button" class="icon-button" data-action="close-dialog" aria-label="关闭">×</button></div><p class="muted">粘贴 BOSS 职位详情链接，每行一个。添加后先读取详情，再审核加入队列。</p><label for="job-urls">职位链接</label><textarea id="job-urls" rows="6" placeholder="https://www.zhipin.com/job_detail/….html" required></textarea><div class="dialog-footer"><button class="button secondary" type="button" data-action="close-dialog">取消</button><button class="button primary" type="submit">添加到清单</button></div></form></dialog>
   <dialog id="reconcile-dialog"><form id="reconcile-form"><div class="dialog-heading"><h2>记录人工核查结果</h2><button type="button" class="icon-button" data-action="close-dialog" aria-label="关闭">×</button></div><p class="muted">先到 BOSS 核对聊天记录，再填写实际结果。此操作不会重新发送消息。</p><label for="reconcile-state">核查结果</label><select id="reconcile-state"><option value="waiting_reply">招呼已发送，等待回复</option><option value="resume_sent">附件简历已发送</option><option value="closed">结束该岗位</option></select><label for="reconcile-note">核查依据</label><textarea id="reconcile-note" rows="3" required placeholder="例如：聊天记录显示今天 10:30 已发出招呼"></textarea><div class="dialog-footer"><button class="button primary" type="submit">保存核查结果</button></div></form></dialog>
-  <dialog id="preview-dialog"><div class="dialog-heading"><h2>页面截图</h2><button class="icon-button" data-action="close-dialog" aria-label="关闭">×</button></div><img id="page-preview" alt="当前受控浏览器页面截图"></dialog>
   <div id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

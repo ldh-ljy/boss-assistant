@@ -55,6 +55,8 @@ export const configSchema = z.object({
   batchLimit: z.number().int().min(1).max(50).default(5),
   autoResume: z.boolean().default(false),
   greetingMode: z.enum(['platform', 'compose']).default('platform'),
+  recruitingEmailProvider: z.enum(['http', 'claude']).default('http'),
+  recruitingEmailAgentUrl: z.string().trim().max(2000).default(''),
   ai: z.object({
     enabled: z.boolean().default(false),
     baseUrl: z.string().default(''),
@@ -70,6 +72,15 @@ export interface ScreenReport {
   reviewedJobIds?: string[];
   excluded: Array<{ jobId: string; issues: FilterIssue[] }>;
 }
+export interface RecruitingContact {
+  email: string;
+  sourceUrl: string;
+  evidence: string;
+}
+export type RecruitingEmailResult = { checkedAt: string } & (
+  | { kind: 'job' | 'company'; contact: RecruitingContact }
+  | { kind: 'not_found' }
+);
 export type JobState = 'draft' | 'filtered' | 'queued' | 'greeting' | 'waiting_reply' | 'reply_review' | 'resume_ready' | 'sending_resume' | 'resume_sent' | 'closed' | 'review' | 'uncertain';
 export interface Job {
   id: string; url: string; title: string; company: string; recruiter: string;

@@ -9,9 +9,11 @@ import { ExtensionAdapter, ExtensionBridge } from './extension-bridge.js';
 import type { Adapter, Job } from './types.js';
 import { PatchrightManager } from './patchright.js';
 import { AutoApply } from './auto-apply.js';
+import { RecruitingEmailLookup } from './recruiting-email.js';
 
 export class Runtime {
   real: Store;
+  recruitingEmail: RecruitingEmailLookup;
   demo: Store;
   manager: BrowserManager;
   adapter: Adapter & { bind(job: Job): Promise<string> };
@@ -26,6 +28,7 @@ export class Runtime {
   private demoChats: DemoSite['chats'] = new Map();
   constructor(readonly dataDir: string) {
     this.real = new Store(join(dataDir, 'assistant.sqlite'));
+    this.recruitingEmail = new RecruitingEmailLookup(this.real);
     this.bridge = new ExtensionBridge(dataDir);
     // Demonstrations are isolated and deliberately reset on process restart.
     this.demo = new Store(':memory:');
@@ -108,6 +111,7 @@ export class Runtime {
   }
   async close() {
     this.auto.stop(); this.runner.pause(); this.bridge.cancel('服务正在关闭'); await this.manager.close(); await this.patchright.close();
+    await this.recruitingEmail.close();
     await this.auto.done;
     const deadline = Date.now() + 10000;
     while ((this.runner.busy || this.runner.running) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));

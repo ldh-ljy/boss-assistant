@@ -9,8 +9,10 @@ import { AiService } from './ai.js';
 import { jobUrl, bossPageUrl, districtsSchema, type Config } from './types.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { filterIssues } from './filters.js';
+import { recruitingAgentEndpoint } from './recruiting-email.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+class BusyError extends Error {}
 export function createApp(dataDir = resolve(root, 'data')) {
   const runtime = new Runtime(dataDir); const ai = new AiService();
   const token = randomBytes(32).toString('hex');
@@ -68,16 +70,26 @@ export function createApp(dataDir = resolve(root, 'data')) {
     if (req.headers['x-session-token'] !== token) { res.status(403).json({ error: '会话已失效，请刷新本地面板' }); return; }
     next();
   });
-  const snapshot = () => ({ mode: runtime.mode, transport: runtime.transport, extension: runtime.bridge.status(), extensionFolder: join(root, 'extension'), switching: runtime.switching, config: runtime.store.config(), hasKey: !!ai.key, browser: runtime.browserStatus(), runner: runtime.runner.status(), auto: runtime.auto.status(), jobs: runtime.store.jobs(), candidateIds: runtime.auto.candidateIds(), submittedIds: [...runtime.store.submittedIds()], events: runtime.store.events() });
-  const idle = () => { if (runtime.runner.busy || runtime.runner.running || runtime.auto.running || runtime.switching) throw new Error('请先暂停并等待当前操作结束'); };
+  const snapshot = () => {
+    const jobs = runtime.store.jobs(), candidateIds = runtime.auto.candidateIds();
+    const visible = new Set(candidateIds);
+    return {
+      mode: runtime.mode, transport: runtime.transport, extension: runtime.bridge.status(),
+      extensionFolder: join(root, 'extension'), switching: runtime.switching, config: runtime.store.config(),
+      hasKey: !!ai.key, browser: runtime.browserStatus(), runner: runtime.runner.status(), auto: runtime.auto.status(),
+      jobs, candidateIds, submittedIds: [...runtime.store.submittedIds(jobs)], events: runtime.store.events(),
+      recruitingEmail: runtime.mode === 'real' ? runtime.recruitingEmail.status(jobs.filter(job => visible.has(job.id))) : null,
+    };
+  };
+  const idle = () => { if (runtime.runner.busy || runtime.runner.running || runtime.auto.running || runtime.switching) throw new BusyError('请先暂停并等待当前操作结束'); };
   function post(path: string, action: (body: any) => Promise<unknown> | unknown, concurrent = false) {
     app.post(`/api${path}`, async (req, res) => {
       if (!concurrent && mutating) { res.status(409).json({ error: '另一项操作正在进行，请稍候' }); return; }
       if (!concurrent) mutating = true;
-      try { if (runtime.switching && path !== '/pause') throw new Error('正在切换浏览器，请稍候'); res.json(await action(req.body ?? {})); }
+      try { if (runtime.switching && path !== '/pause') throw new BusyError('正在切换浏览器，请稍候'); res.json(await action(req.body ?? {})); }
       catch (error) {
         const message = error instanceof z.ZodError ? error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('；') : (error as Error).message;
-        res.status(400).json({ error: message });
+        res.status(error instanceof BusyError && path === '/settings' ? 409 : 400).json({ error: message });
       } finally { if (!concurrent) mutating = false; }
     });
   }
@@ -90,12 +102,22 @@ export function createApp(dataDir = resolve(root, 'data')) {
   post('/browser/close', async () => { idle(); runtime.runner.pause(); await runtime.manager.exclusive(() => runtime.activeBrowser.close()); return snapshot(); });
   post('/settings', body => {
     idle();
-    const config = runtime.store.saveConfig(body.config);
+    const current = runtime.store.config();
+    const input = z.object({ recruitingEmailProvider: z.enum(['http', 'claude']).optional(), recruitingEmailAgentUrl: z.string().trim().max(2000).optional() }).passthrough().parse(body.config);
+    const agentUrl = input.recruitingEmailAgentUrl ?? current.recruitingEmailAgentUrl;
+    if (agentUrl) recruitingAgentEndpoint(agentUrl);
+    const agentToken = z.string().trim().max(4096).optional().parse(body.recruitingAgentToken);
+    const config = runtime.store.saveConfig({ ...input, recruitingEmailAgentUrl: agentUrl, recruitingEmailProvider: input.recruitingEmailProvider ?? current.recruitingEmailProvider });
     runtime.runner.pause();
     restoreJobsMatchingFilters(config);
     if (typeof body.apiKey === 'string' && body.apiKey.trim()) ai.key = body.apiKey.trim();
     if (body.clearKey === true) ai.key = '';
-    return { config, hasKey: !!ai.key };
+    if (runtime.mode === 'real') {
+      if (agentToken) runtime.recruitingEmail.token = agentToken;
+      else if (current.recruitingEmailAgentUrl && agentUrl !== current.recruitingEmailAgentUrl) runtime.recruitingEmail.token = '';
+      if (body.clearRecruitingAgentToken === true) runtime.recruitingEmail.token = '';
+    }
+    return { config, hasKey: !!ai.key, hasRecruitingAgentToken: runtime.mode === 'real' && !!runtime.recruitingEmail.token };
   });
   function restoreJobsMatchingFilters(config: Config) {
     for (const job of runtime.store.jobs()) {
@@ -209,6 +231,18 @@ export function createApp(dataDir = resolve(root, 'data')) {
     if (ids.some(id => !visible.has(id))) throw new Error('部分岗位已不在本次机会清单，请重新选择');
     runtime.runner.queue(ids, true);
     void runtime.runner.start(ids).catch(error => { runtime.store.event(null, 'error', (error as Error).message); runtime.runner.pause(); });
+    return snapshot();
+  });
+  post('/jobs/recruiting-email', body => {
+    if (runtime.mode !== 'real') throw new Error('请在真实工作区查询招聘邮箱');
+    if (runtime.auto.running) throw new Error('请等本次岗位筛选完成');
+    const input = z.object({ ids: z.array(z.string()).max(200, '一次最多查询 200 个岗位，请缩小勾选范围').optional() }).parse(body);
+    const visible = new Set(runtime.auto.candidateIds());
+    const ids = [...new Set(input.ids ?? visible)];
+    if (!ids.length) throw new Error('机会清单没有可查询的岗位');
+    if (ids.length > 200) throw new Error('一次最多查询 200 个岗位，请缩小勾选范围');
+    if (ids.some(id => !visible.has(id))) throw new Error('部分岗位已不在本次机会清单，请重新选择');
+    runtime.recruitingEmail.start(runtime.store.config(), ids.map(id => runtime.store.get(id)));
     return snapshot();
   });
   post('/pause', () => { runtime.auto.stop(); runtime.runner.pause(); runtime.bridge.cancel(); return snapshot(); }, true);
