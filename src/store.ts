@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { configSchema, jobUrl, type Config, type Job, type ScreenReport } from './types.js';
+import { configSchema, jobUrl, type Config, type Job, type RecruitingEmailResult, type ScreenReport } from './types.js';
 
 const contactedStates = new Set<Job['state']>(['waiting_reply', 'reply_review', 'resume_ready', 'sending_resume', 'resume_sent']);
 
@@ -14,6 +14,7 @@ export class Store {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
       CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS screen_report (id INTEGER PRIMARY KEY, json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS recruiting_email_cache (key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, url TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at TEXT NOT NULL, job_id TEXT, kind TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '');`);
@@ -39,6 +40,23 @@ export class Store {
   }
   saveScreenReport(report: ScreenReport) {
     this.db.prepare('INSERT INTO screen_report VALUES (1,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json').run(JSON.stringify(report));
+  }
+  recruitingEmails() {
+    const rows = this.db.prepare('SELECT key, json FROM recruiting_email_cache WHERE expires_at > ?').all(Date.now()) as { key: string; json: string }[];
+    return new Map(rows.map(row => [row.key, JSON.parse(row.json) as RecruitingEmailResult]));
+  }
+  saveRecruitingEmails(results: Map<string, RecruitingEmailResult>) {
+    const now = Date.now();
+    const save = this.db.prepare('INSERT OR REPLACE INTO recruiting_email_cache VALUES (?,?,?)');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM recruiting_email_cache WHERE expires_at <= ?').run(now);
+      for (const [key, result] of results) {
+        const days = result.kind === 'not_found' ? 1 : 7;
+        save.run(key, now + days * 86400_000, JSON.stringify(result));
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   jobs(): Job[] { return (this.db.prepare('SELECT json FROM jobs ORDER BY rowid DESC').all() as { json: string }[]).map(r => JSON.parse(r.json)); }
   submittedIds(jobs = this.jobs()): Set<string> {

@@ -96,6 +96,58 @@ test('default BOSS greeting works with new recruiter heading, whitespace keyword
   } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
 });
 
+test('Patchright confirms BOSS greetings with and without a sent-message dialog and continues the batch', { timeout: 60000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-sent-dialog-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  const config = () => store.config();
+  const adapter = new PatchrightAdapter(manager, config);
+  const runner = new Runner(store, adapter, config, fn => fn());
+  const sends: string[] = [];
+  let confirmedReloads = 0;
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== 'https://www.zhipin.com') { await route.abort(); return; }
+      const key = url.pathname.match(/(first|second)/)?.[1] || '';
+      if (url.pathname.startsWith('/sent/')) {
+        sends.push(key);
+        await route.fulfill({ json: { ok: true } });
+        return;
+      }
+      if (key === 'first' && sends.includes(key)) confirmedReloads++;
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
+        <div class="job-banner"><h1>开发工程师 ${key}</h1><span class="salary">20-30K</span>
+        <a class="${key === 'first' && sends.includes(key) ? 'after-contact' : 'btn-startchat'}" href="#" onclick="greet();return false">${sends.includes(key) ? '继续沟通' : '立即沟通'}</a></div>
+        <div class="company-name">示例公司 ${key}</div><div class="job-boss-info"><h2>招聘者 ${key}</h2></div>
+        <div class="job-sec-text">长期开发岗位</div>
+        <div class="result-overlay" hidden><div class="result-card"><h3>已向BOSS发送消息</h3><p>BOSS 已设置的打招呼语</p>
+        <button onclick="this.closest('.result-overlay').hidden=true">留在此页</button><button onclick="fetch('/unexpected')">继续沟通</button></div></div>
+        <script>async function greet(){await fetch('/sent/${key}');const button=document.querySelector('.btn-startchat');button.textContent='继续沟通';if(${key === 'second'})document.querySelector('.result-overlay').hidden=false;else button.className='after-contact';}</script>` });
+    });
+    const jobs = [];
+    for (const key of ['first', 'second']) {
+      const url = `https://www.zhipin.com/job_detail/${key}.html`;
+      jobs.push(store.add({ ...await adapter.inspect(url), url }));
+    }
+    const job = jobs[1];
+    const recipient = { company: job.company, recruiter: job.recruiter, jobUrl: job.url, startChat: config().selectors.startChat };
+    assert.equal(await manager.page!.evaluate(readPlatformReceipt, recipient), false);
+    await manager.page!.locator('.result-overlay').evaluate(element => element.removeAttribute('hidden'));
+    assert.equal(await manager.page!.evaluate(readPlatformReceipt, recipient), false, 'the job button still says 立即沟通');
+    await manager.page!.locator('.result-overlay').evaluate(element => element.setAttribute('hidden', ''));
+    const ids = jobs.map(job => job.id);
+    runner.queue(ids); await runner.start(ids);
+    for (const job of jobs) assert.equal(store.get(job.id).state, 'waiting_reply', store.get(job.id).note);
+    assert.deepEqual([...sends].sort(), ['first', 'second']);
+    assert.equal(confirmedReloads, 1);
+    assert.match(store.get(jobs[0].id).note, /刷新后仍显示/);
+    assert.deepEqual([...store.submittedIds()].sort(), [...ids].sort());
+    await assert.rejects(adapter.greet(store.get(jobs[1].id), config(), () => {}), /不会重复联系/);
+    assert.equal(sends.length, 2);
+  } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
+});
+
 test('Patchright verifies a delivered platform greeting after a slow chat redirect', { timeout: 35000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'boss-slow-greeting-'));
   const manager = new PatchrightManager(dir), store = new Store(':memory:');
@@ -131,6 +183,37 @@ test('Patchright verifies a delivered platform greeting after a slow chat redire
   } finally { runner.pause(); await manager.close(); store.close(); removeTestDir(dir); }
 });
 
+test('Patchright stops JD screening when a detail page redirects to security verification', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-verify-browser-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  store.saveConfig({ keywords: ['Python'] });
+  const config = () => demoConfig(store.config());
+  const adapter = new PatchrightAdapter(manager, config);
+  const runner = new Runner(store, adapter, config, fn => fn());
+  const auto = new AutoApply(store, adapter, runner, config, fn => fn());
+  let detailRequests = 0;
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== 'https://www.zhipin.com') { await route.abort(); return; }
+      if (url.pathname === '/web/geek/jobs') {
+        await route.fulfill({ contentType: 'text/html', body: '<li class="job-card-box"><a class="job-name" href="/job_detail/verify-test.html">Python</a></li>' });
+      } else if (url.pathname === '/job_detail/verify-test.html') {
+        detailRequests++;
+        await route.fulfill({ status: 302, headers: { Location: '/web/passport/zp/verify.html' } });
+      } else {
+        await route.fulfill({ contentType: 'text/html', body: '<h1>Security verification</h1>' });
+      }
+    });
+    await auto.screen();
+    assert.equal(detailRequests, 1);
+    assert.equal(auto.status().phase, 'error');
+    assert.match(auto.status().message, /在浏览器窗口完成验证后重试/);
+    assert.equal(auto.status().scanned, 0);
+  } finally { auto.stop(); await auto.done; await manager.close(); store.close(); removeTestDir(dir); }
+});
+
 test('one-click Patchright searches and reads full JD before filtering and greeting', { timeout: 60000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'boss-auto-browser-'));
   const manager = new PatchrightManager(dir), store = new Store(':memory:');
@@ -156,6 +239,9 @@ test('one-click Patchright searches and reads full JD before filtering and greet
       let body = site.html(url);
       if (url.pathname === '/web/geek/jobs') {
         body = body.replace(/<a class="job-name" href="([^"]+)">([^<]+)<\/a>/g, (_match, href, title) => `<span class="job-name" onclick="event.stopPropagation();document.querySelector('a.more-job-btn').href='${href}'">${title}</span>`);
+        if (url.searchParams.get('query') === 'SQL') {
+          body = body.replace('<ul>', `<ul><li class="job-card-box"><span class="job-name" onclick="event.stopPropagation();document.querySelector('a.more-job-btn').href='/job_detail/unavailable/'">失效的详情链接</span></li>`);
+        }
         body = body.replace('</main>', '<a class="more-job-btn" href="/job_detail/demo-python.html">查看更多信息</a><script>document.querySelectorAll(".job-card-box").forEach(card=>card.onclick=()=>card.querySelector(".job-name").click())</script></main>');
       }
       if (url.pathname.startsWith('/job_detail/')) {
@@ -166,7 +252,7 @@ test('one-click Patchright searches and reads full JD before filtering and greet
       await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
     });
     await auto.start((job, c) => ai.analyze(job, c)); auto.stop();
-    assert.deepEqual(searches, ['Python']);
+    assert.deepEqual(searches, ['Python', 'TypeScript', 'SQL']);
     assert.equal(site.sent, 1);
     assert.equal(store.jobs().filter(job => job.state === 'filtered').length, 2);
     assert.ok(store.jobs().find(job => job.url.includes('demo-python'))!.note.includes('驻场'), 'words past 20,000 characters still block contact');

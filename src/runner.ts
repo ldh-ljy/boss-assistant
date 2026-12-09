@@ -1,6 +1,7 @@
 import { Store } from './store.js';
 import { classifyReply, PausedError, ReviewError, UncertainError, type Adapter, type Config, type Job } from './types.js';
 import { filterIssues } from './filters.js';
+import type { operationPace } from './operation-pace.js';
 
 export class Runner {
   running = false;
@@ -11,7 +12,8 @@ export class Runner {
   private timer?: NodeJS.Timeout;
   private pauseEpoch = 0;
   constructor(readonly store: Store, readonly adapter: Adapter, readonly settings: () => Config,
-    readonly exclusive: <T>(fn: () => Promise<T>) => Promise<T>) {}
+    readonly exclusive: <T>(fn: () => Promise<T>) => Promise<T>,
+    private readonly paceGreeting?: ReturnType<typeof operationPace>) {}
   checkpoint = () => { if (this.stopped) throw new PausedError('任务已暂停'); };
   status() { return { running: this.running, monitoring: this.monitoring, busy: this.busy, lastCheck: this.lastCheck }; }
   candidates() {
@@ -52,8 +54,12 @@ export class Runner {
     try {
       for (const job of this.store.jobs().filter(j => j.state === 'queued' && (!ids || ids.includes(j.id))).slice(0, this.settings().batchLimit)) {
         if (this.stopped) break;
-        await this.execute(job, 'greet');
+        await this.paceGreeting?.(this.checkpoint);
+        try { await this.execute(job, 'greet'); }
+        finally { this.paceGreeting?.defer(); }
       }
+    } catch (error) {
+      if (!(error instanceof PausedError)) throw error;
     } finally { this.running = false; }
   }
   pause() { this.stopped = true; this.monitoring = false; this.pauseEpoch++; if (this.timer) clearTimeout(this.timer); this.timer = undefined; }

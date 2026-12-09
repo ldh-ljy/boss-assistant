@@ -19,7 +19,7 @@ npm start
 
 ## 搜索、审查和联系岗位
 
-1. 在「求职与 AI 设置」保存岗位关键词、城市、薪资和排除词。JD 默认排除短期、外派和驻场。招聘者默认过滤 7 天及以上未活跃，状态未知时保留。
+1. 在「求职与 AI 设置」填写岗位关键词、城市、薪资和排除词，修改自动保存。JD 默认排除短期、外派和驻场。招聘者默认过滤 7 天及以上未活跃，状态未知时保留。
 2. 在机会清单的「区县」输入如「余杭区，西湖区」并应用。填写多个区县时，工作地址满足其中任意一个就通过区县筛选。留空表示不限。打开并登录浏览器，然后点「搜索并筛选」。每次搜索都会清空上次的显示结果，机会清单只显示本次符合条件、尚未联系的岗位。月薪区间可在「求职与 AI 设置」调整，岗位标注的区间须完整落在设定范围内。筛选不会发消息。
 3. 点岗位展开查看 JD。勾选要联系的岗位，点「给选中岗位打招呼」。默认使用 BOSS 平台招呼，每次受联系上限约束。
 4. 在「已打招呼」查看联系结果、检查回复或开启监听。HR 明确索要后才可发送配置的 BOSS 附件。自动发送附件需要在设置里开启。
@@ -32,7 +32,7 @@ npm start
 
 2026-11-26 增加 Patchright 通道，参考 `get_jobs` 的持久化上下文、新建业务页、关闭启动空白页和保留系统 UA／实际视口的方式。底层使用独立的 Patchright Node 包，不通过 Puppeteer 连接其浏览器，不调用 `Debugger.enable` 或 `Debugger.setSkipAllPauses`，不修改 `get_jobs`。默认从 `/web/geek/jobs` 进入；登录由用户在窗口完成。真实职位列表已加载且未跳空白，账号登录后的聊天和附件元素仍需实际校准。
 
-登录目录为 `data/real/patchright-profile/`，与旧 Puppeteer 的 `browser-profile/`、`get_jobs/browser-data/` 以及日常浏览器隔离。首次需重新登录。面板「浏览器连接」可切换通道；切换前暂停任务。旧的「兼容启动模式」开关只影响 Puppeteer。
+登录目录为 `data/real/patchright-profile/`，与日常浏览器隔离。首次使用时，在机会清单点击「登录 BOSS」，在打开的窗口中完成登录。
 
 普通浏览器扩展目录为 `extension/`，在 Edge／Chrome 扩展管理页开启开发人员模式并加载解压缩文件夹，随后在面板生成一次性配对码，在扩展弹窗配对并绑定已登录的 BOSS 标签页。扩展作为备用通道保留，真实页面尚未验证。
 
@@ -69,6 +69,44 @@ npm start
 - 需要电脑、服务及所选浏览器持续运行才能检查回复。暂停不会撤回已经发出的操作；发出后仍会核实结果。
 - 工具不会自动识别面试日程、承诺到岗时间或谈薪。含糊回复保留人工处理。
 - 重启后队列保留但不自动执行；执行中断的外部发送会标记为不确定。
+
+## 查询官方招聘邮箱
+
+在真实工作区打开「求职与 AI 设置 → 招聘邮箱查询 Agent」。已安装并登录 Claude Code CLI 时，选择「本机 Claude Code」即可使用现有登录。也可选择「外部 HTTP Agent」并填写完整接口地址。云端使用 HTTPS，本机可使用回环地址的 HTTP。外部 Agent 需要鉴权时填写访问令牌，或设置 `BOSS_RECRUITING_AGENT_TOKEN`。界面填写的令牌只在当前进程内有效。
+
+筛选后点击「查询招聘邮箱」查询当前清单，或勾选岗位后点「查询选中岗位邮箱」。岗位卡片展示岗位投递邮箱、公司通用招聘邮箱或未找到结果。展开岗位可查看来源原文。找到的邮箱缓存 7 天，未找到的结果缓存 1 天。
+
+Agent 需具备公开网页搜索与读取能力，并提供下列 JSON 接口。助手按公司和城市合并请求，发送公司名、城市、岗位标题和本次请求中的数字编号。配置令牌后会携带 `Authorization: Bearer <token>`。
+
+请求示例：
+
+```json
+{"companies":[{"ref":0,"company":"示例科技","city":"杭州","jobs":[{"ref":0,"title":"后端工程师"},{"ref":1,"title":"测试工程师"}]}]}
+```
+
+响应示例：
+
+```json
+{
+  "companies": [{
+    "ref": 0,
+    "officialDomain": "example.com",
+    "companyEmail": {
+      "email": "careers@example.com",
+      "sourceUrl": "https://example.com/careers",
+      "evidence": "人才招聘：careers@example.com"
+    },
+    "jobEmails": [{
+      "ref": 0,
+      "email": "engineering@example.com",
+      "sourceUrl": "https://example.com/careers/backend",
+      "evidence": "后端工程师投递：engineering@example.com"
+    }]
+  }]
+}
+```
+
+每家公司须返回一条结果，编号与请求对应。Agent 应确认招聘页面属于目标雇主，并引用公开页面中实际出现的邮箱。助手校验结构、来源域名和原文邮箱，公司通用邮箱可用于没有岗位专用邮箱的岗位。没有结果时返回 `companyEmail: null`、`jobEmails: []`，无法确认官网域名时返回 `officialDomain: null`。来源链接可在岗位卡片复核。
 
 ## 验证
 
