@@ -10,17 +10,23 @@ export function activityIssue(activity: string | undefined, maxDays: number) {
   return days >= maxDays ? `招聘者近期不活跃（${activity}，过滤 ${maxDays} 天及以上）` : '';
 }
 
-export function districtIssue(job: Pick<Job, 'location' | 'workAddress'>, districts: string[]) {
-  if (!districts.length) return '';
+export function districtName(value: string) {
+  const term = value.normalize('NFKC').replace(/\s+/g, '');
+  return /[区县市旗]$/.test(term) ? term : `${term}区`;
+}
+
+export function matchesDistrict(job: Pick<Job, 'location' | 'workAddress'>, term: string) {
   const address = (job.workAddress || job.location || '').normalize('NFKC').replace(/\s+/g, '');
   const city = (job.location || '').normalize('NFKC').trim().split(/[·•\s]/, 1)[0].replace(/市$/, '');
   const cityIndex = city && !/[区县旗]$/.test(city) ? address.indexOf(city) : -1;
   const afterCity = cityIndex < 0 ? '' : address.slice(cityIndex + city.length).replace(/^[市·•,，-]+/, '');
-  const terms = districts.map(value => {
-    const term = value.normalize('NFKC').replace(/\s+/g, '');
-    return /[区县市旗]$/.test(term) ? term : `${term}区`;
-  });
-  if (terms.some(term => address.startsWith(term) || afterCity.startsWith(term))) return '';
+  return address.startsWith(term) || afterCity.startsWith(term);
+}
+
+export function districtIssue(job: Pick<Job, 'location' | 'workAddress'>, districts: string[]) {
+  const terms = districts.map(districtName);
+  if (!terms.length || terms.some(term => matchesDistrict(job, term))) return '';
+  const address = (job.workAddress || job.location || '').normalize('NFKC').replace(/\s+/g, '');
   return `工作地址未匹配 ${terms.join('、')}（${address || '未读取到地址'}）`;
 }
 

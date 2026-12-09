@@ -67,7 +67,7 @@ export function createApp(dataDir = resolve(root, 'data')) {
   app.get('/', (_req, res) => { res.type('html').send(readFileSync(join(root, 'public/index.html'), 'utf8').replace('__SESSION_TOKEN__', token)); });
   app.use(express.static(join(root, 'public'), { index: false }));
   app.use('/api', (req, res, next) => {
-    if (req.headers['x-session-token'] !== token) { res.status(403).json({ error: '会话已失效，请刷新本地面板' }); return; }
+    if (req.headers['x-session-token'] !== token) { res.status(403).json({ code: 'session_expired', error: '会话已失效，请刷新本地面板' }); return; }
     next();
   });
   const snapshot = () => {
@@ -101,6 +101,7 @@ export function createApp(dataDir = resolve(root, 'data')) {
   post('/browser', async body => { idle(); await runtime.launch(z.boolean().parse(body.headless)); return snapshot(); });
   post('/browser/close', async () => { idle(); runtime.runner.pause(); await runtime.manager.exclusive(() => runtime.activeBrowser.close()); return snapshot(); });
   post('/settings', body => {
+    if (body.mode !== undefined && body.mode !== runtime.mode) throw new Error('工作区已切换，请刷新本地面板后再修改设置');
     idle();
     const current = runtime.store.config();
     const input = z.object({ recruitingEmailProvider: z.enum(['http', 'claude']).optional(), recruitingEmailAgentUrl: z.string().trim().max(2000).optional() }).passthrough().parse(body.config);

@@ -71,8 +71,30 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     await page.click('#search-filters-form button');
     await page.waitForFunction(() => document.querySelector('.candidate-summary')?.textContent?.includes('共 0 个岗位'));
     assert.deepEqual(runtime.store.config().districts, ['上城区']);
-    await page.click('[data-action="screen"]');
+    await page.evaluate(() => {
+      const fetchFromPage = window.fetch;
+      window.fetch = async (input, init) => {
+        if (input === '/api/settings' && init?.method === 'POST') {
+          window.fetch = fetchFromPage;
+          await new Promise<void>(resolve => window.addEventListener('release-settings-save', () => resolve(), { once: true }));
+        }
+        return fetchFromPage(input, init);
+      };
+    });
+    await page.click('[data-view="settings"]');
+    await page.$eval('#auto-scan-limit', field => {
+      (field as HTMLInputElement).value = '500';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.click('[data-view="board"]');
+    await page.locator('[data-action="screen"]').click();
+    await page.waitForFunction(() => document.querySelector('#toast')?.textContent?.includes('等待筛选设置保存'));
+    assert.equal(runtime.store.config().autoScanLimit, 3, 'search waits for the pending settings update');
+    assert.equal(runtime.auto.running, false);
+    await page.evaluate(() => window.dispatchEvent(new Event('release-settings-save')));
     await page.waitForFunction(() => document.querySelector('.candidate-summary')?.textContent?.includes('筛选完成 · 共 0 个岗位'));
+    assert.equal(runtime.store.config().autoScanLimit, 500);
+    assert.equal(runtime.store.events().find(event => event.kind === 'auto_started')?.detail, '搜索筛选：每区县上限 500，共 1 个区县');
     assert.ok(runtime.store.jobs().every(job => job.state === 'filtered'));
     assert.equal(await page.$$eval('[data-report-rule="区县不匹配"] li', rows => rows.length), 3);
     await page.$eval('#districts', el => (el as HTMLInputElement).value = '【余杭区，西湖区】');
@@ -80,9 +102,17 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     await page.waitForFunction(() => document.querySelectorAll('.job-row').length === 2);
     assert.deepEqual(runtime.store.config().districts, ['余杭区', '西湖区']);
     const previousScreen = await page.$eval('#screen-report', element => (element as HTMLElement).dataset.started);
-    await page.click('[data-action="screen"]');
+    await page.click('[data-view="settings"]');
+    await page.$eval('#auto-scan-limit', field => {
+      (field as HTMLInputElement).value = '3';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.click('[data-view="board"]');
+    await page.locator('[data-action="screen"]').click();
     await page.waitForFunction(started => (document.querySelector('#screen-report') as HTMLElement)?.dataset.started !== started
       && document.querySelector('.candidate-summary')?.textContent?.includes('筛选完成 · 共 2 个岗位'), {}, previousScreen);
+    assert.equal(runtime.store.events().find(event => event.kind === 'auto_started')?.detail, '搜索筛选：每区县上限 3，共 2 个区县');
+    assert.match(await page.$eval('#jd-coverage', element => element.textContent || ''), /余杭区 1\/3，西湖区 1\/3/);
     const locations = await page.$$eval('.job-row .job-company', rows => rows.map(row => row.textContent || ''));
     assert.ok(locations.some(location => location.includes('余杭区')));
     assert.ok(locations.some(location => location.includes('西湖区')));
@@ -256,6 +286,50 @@ test('settings autosave preserves drafts, ignores inactive Agent fields and retr
     assert.equal(await page.$eval('#max-salary', input => (input as HTMLInputElement).value), '28');
     assert.equal(await page.$eval('#recruiting-email-provider', select => (select as HTMLSelectElement).value), 'claude');
   } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
+});
+
+test('settings autosave recovers after a local service restart without discarding the draft', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-settings-session-'));
+  let current = createApp(dir);
+  const server = createServer((req, res) => current.app(req, res));
+  server.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: 'networkidle0' });
+    await page.click('[data-view="settings"]');
+    await page.waitForSelector('#auto-scan-limit');
+    const oldToken = current.token;
+    await current.runtime.close();
+    current = createApp(dir);
+    assert.notEqual(current.token, oldToken);
+
+    const expired = page.waitForResponse(response => response.url() === url + '/api/settings' && response.status() === 403);
+    await page.click('#auto-scan-limit');
+    await page.keyboard.down('Control');
+    await page.keyboard.press('A');
+    await page.keyboard.up('Control');
+    await page.keyboard.press('Backspace');
+    await page.type('#auto-scan-limit', '500');
+    await expired;
+    await page.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存', { timeout: 5000 });
+    assert.equal(current.runtime.store.config().autoScanLimit, 500);
+    assert.equal(await page.$eval('#auto-scan-limit', field => (field as HTMLInputElement).value), '500');
+
+    const wrongMode = await fetch(url + '/api/settings', {
+      method: 'POST', headers: { 'X-Session-Token': current.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'demo', config: { ...current.runtime.store.config(), autoScanLimit: 99 } }),
+    });
+    assert.equal(wrongMode.ok, false);
+    assert.equal(current.runtime.store.config().autoScanLimit, 500);
+  } finally {
+    await browser.close();
+    await current.runtime.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    removeTestDir(dir);
+  }
 });
 
 test('recruiting email Agent looks up visible jobs, validates evidence and reuses cached results', { timeout: 30000 }, async () => {

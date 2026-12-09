@@ -1,10 +1,33 @@
 import { Store } from './store.js';
 import { Runner } from './runner.js';
-import { filterDecisions } from './filters.js';
-import { searchUrls } from './search.js';
+import { districtName, filterDecisions, matchesDistrict } from './filters.js';
+import { searchKeywords, searchUrls } from './search.js';
 import { PausedError, jobUrl, type Adapter, type Config, type FilterIssue, type Job, type ScreenReport } from './types.js';
 
 type Analyze = (job: Job, config: Config) => Promise<Partial<Job>>;
+type Coverage = NonNullable<ScreenReport['coverage']>;
+type Quota = Coverage[number];
+type Candidate = { url: string; title?: string; keywords: Set<string> };
+type Placement = { quota: Quota; index: number; candidate: Candidate };
+
+function findPlacement(candidate: Candidate, quotas: Quota[], assigned: Map<Quota, Candidate[]>, visited = new Set<Quota>()): Placement[] | undefined {
+  const eligible = quotas.filter(quota => candidate.keywords.has(quota.keyword) && !visited.has(quota));
+  for (const quota of eligible) {
+    const index = assigned.get(quota)!.length;
+    if (index < quota.limit) return [{ quota, index, candidate }];
+  }
+  // A JD found under several keywords can move to another quota without re-reading it.
+  for (const quota of eligible) {
+    if (visited.has(quota)) continue;
+    visited.add(quota);
+    const occupants = assigned.get(quota)!;
+    for (const [index, occupant] of occupants.entries()) {
+      const moves = findPlacement(occupant, quotas, assigned, visited);
+      if (moves) return [...moves, { quota, index, candidate }];
+    }
+  }
+  return undefined;
+}
 export class AutoApply {
   running = false;
   done: Promise<void> = Promise.resolve();
@@ -35,40 +58,90 @@ export class AutoApply {
     if (!this.adapter.discover) throw new Error('当前通道不支持一键搜索，请切换 Patchright');
     searchUrls(config); // Validate all search inputs before any external action.
     if (analyze && config.autoResume && !config.resumeName.trim()) throw new Error('已开启自动发简历，请先填写附件完整文件名');
-    this.report = { startedAt: new Date().toISOString(), reviewedJobIds: [], excluded: [] };
+    const keywords = searchKeywords(config);
+    const districts = config.districts.length ? [...new Set(config.districts.map(districtName))] : [''];
+    const baseLimit = Math.floor(config.autoScanLimit / keywords.length), remainder = config.autoScanLimit % keywords.length;
+    const coverage = keywords.flatMap((keyword, index) => districts.map(district => ({
+      keyword, district, limit: baseLimit + Number(index < remainder), scanned: 0,
+    })));
+    this.report = { startedAt: new Date().toISOString(), reviewedJobIds: [], excluded: [], coverage };
     this.store.saveScreenReport(this.report);
     this.runner.pause();
     this.stopped = false; this.running = true;
     this.progress = { phase: 'searching', scanned: 0, skipped: 0, greeted: 0, message: '正在按城市和关键词搜索岗位' };
-    this.store.event(null, 'auto_started', `搜索筛选：最多扫描 ${config.autoScanLimit} 个岗位`);
-    this.done = this.run(config, analyze); return this.done;
+    const limitLabel = config.districts.length ? `每区县上限 ${config.autoScanLimit}，共 ${districts.length} 个区县` : `最多扫描 ${config.autoScanLimit} 个岗位`;
+    this.store.event(null, 'auto_started', `搜索筛选：${limitLabel}`);
+    this.done = this.run(config, coverage, analyze); return this.done;
   }
-  private async run(config: Config, analyze?: Analyze) {
+  private async *readJobs(config: Config, coverage: Coverage, autoContact: boolean) {
+    const savedJobs = this.store.jobs();
+    const jobsByUrl = new Map(savedJobs.map(job => [job.url, job]));
+    const submitted = this.store.submittedIds(savedJobs);
+    const matches = new Map<string, Candidate>();
+    for (const keyword of searchKeywords(config)) {
+      if (!coverage.some(quota => quota.keyword === keyword && quota.limit > 0)) continue;
+      this.checkpoint();
+      this.progress.phase = 'searching'; this.progress.message = `正在搜索：${keyword}`;
+      // Locations may only be visible on detail pages. Keep the available search results
+      // so enough candidates remain after district filtering and cross-keyword deduplication.
+      const candidates = await this.exclusive(() => this.adapter.discover!({ ...config, keywords: [keyword] }, this.checkpoint, Infinity));
+      for (const candidate of candidates) {
+        const url = jobUrl(candidate.url);
+        const existing = matches.get(url);
+        if (existing) existing.keywords.add(keyword);
+        else matches.set(url, { ...candidate, url, keywords: new Set([keyword]) });
+      }
+    }
+    const assigned = new Map<Quota, Candidate[]>(coverage.map(quota => [quota, []]));
+    const districts = [...new Set(coverage.map(quota => quota.district))];
+    const positions = (candidate: Candidate, address: Pick<Job, 'location' | 'workAddress'>) => {
+      const district = districts.find(name => !name || matchesDistrict(address, name));
+      const moves = district === undefined ? undefined : findPlacement(candidate, coverage.filter(quota => quota.district === district), assigned);
+      return { district, moves };
+    };
+    for (const candidate of matches.values()) {
+      this.checkpoint();
+      if (coverage.every(quota => quota.scanned >= quota.limit)) break;
+      const { url } = candidate;
+      let job = jobsByUrl.get(url);
+      if (job && submitted.has(job.id)) {
+        this.recordExclusion(job.id, [{ rule: '已打招呼', detail: '该岗位已联系，已从机会清单去重' }]);
+        continue;
+      }
+      if (job && job.state !== 'draft' && (autoContact || job.state !== 'filtered')) {
+        this.recordExclusion(job.id, [{ rule: '已在队列或已处理', detail: '岗位已有处理记录，本次跳过' }]);
+        continue;
+      }
+      this.progress.phase = 'reading'; this.progress.message = `核对岗位：${job?.title || candidate.title || url}`;
+      let placement: ReturnType<typeof positions> | undefined;
+      const details = await this.exclusive(() => this.adapter.inspect(url, address => {
+        placement = positions(candidate, address);
+        return !!placement.moves;
+      }));
+      this.checkpoint();
+      const { district, moves } = placement ?? positions(candidate, { location: details.location || '', workAddress: details.workAddress });
+      if (district !== undefined && !moves) continue;
+      job ??= this.store.add({ url, title: candidate.title });
+      // A page cannot overwrite local action/state fields.
+      job = this.store.update(job.id, { title: details.title || '', company: details.company || '', recruiter: details.recruiter || '', recruiterActivity: details.recruiterActivity || '', salary: details.salary || '', location: details.location || '', workAddress: details.workAddress || '', description: details.description ?? job.description });
+      if (!moves) {
+        const issues = filterDecisions(job, config).filter(issue => job.description || issue.rule !== '未命中目标关键词');
+        this.skip(job, issues);
+        continue;
+      }
+      for (const move of moves) {
+        const occupants = assigned.get(move.quota)!;
+        occupants[move.index] = move.candidate;
+        move.quota.scanned = occupants.length;
+      }
+      this.progress.scanned++;
+      yield job;
+    }
+  }
+  private async run(config: Config, coverage: Coverage, analyze?: Analyze) {
     let qualified = 0;
     try {
-      const candidates = await this.exclusive(() => this.adapter.discover!(config, this.checkpoint));
-      const savedJobs = this.store.jobs();
-      const jobsByUrl = new Map(savedJobs.map(job => [job.url, job]));
-      const submitted = this.store.submittedIds(savedJobs);
-      const seen = new Set<string>();
-      for (const candidate of candidates) {
-        this.checkpoint();
-        if (this.progress.scanned >= config.autoScanLimit || this.progress.greeted >= config.batchLimit) break;
-        const url = jobUrl(candidate.url); if (seen.has(url)) continue; seen.add(url);
-        let job = jobsByUrl.get(url);
-        if (job && submitted.has(job.id)) {
-          this.recordExclusion(job.id, [{ rule: '已打招呼', detail: '该岗位已联系，已从机会清单去重' }]);
-          continue;
-        }
-        if (job && job.state !== 'draft' && (analyze || job.state !== 'filtered')) {
-          this.recordExclusion(job.id, [{ rule: '已在队列或已处理', detail: '岗位已有处理记录，本次跳过' }]);
-          continue;
-        }
-        job ??= this.store.add({ url, title: candidate.title });
-        this.progress.scanned++; this.progress.phase = 'reading'; this.progress.message = `读取 JD：${job.title || url}`;
-        const details = await this.exclusive(() => this.adapter.inspect(url)); this.checkpoint();
-        // A page cannot overwrite local action/state fields.
-        job = this.store.update(job.id, { title: details.title || '', company: details.company || '', recruiter: details.recruiter || '', recruiterActivity: details.recruiterActivity || '', salary: details.salary || '', location: details.location || '', workAddress: details.workAddress || '', description: details.description || '' });
+      for await (let job of this.readJobs(config, coverage, !!analyze)) {
         if (!job.title || !job.company || !job.recruiter || !job.description.trim()) {
           if (analyze) throw new Error('岗位详情未完整读取，已暂停，请检查页面适配');
           this.skip(job, [{ rule: '岗位信息不完整', detail: '岗位详情未完整读取' }]); continue;
@@ -92,6 +165,7 @@ export class AutoApply {
         const result = this.store.get(job.id);
         if (result.state !== 'waiting_reply') throw new Error(result.note || '发送未完成，请人工核查');
         this.progress.greeted++;
+        if (this.progress.greeted >= config.batchLimit) break;
       }
       this.checkpoint();
       if (!analyze) {

@@ -1,6 +1,6 @@
 const $ = s => document.querySelector(s);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const token = $('meta[name="session-token"]').content;
+let token = $('meta[name="session-token"]').content;
 let state, view = 'board', selected = '', checked = new Set(), pending = false, toastTimer, reconcileId = '', lastFailureId;
 let settingsTimer, settingsDirty = false, settingsSave, settingsForm;
 const timelinePreviewSize = 10;
@@ -10,18 +10,29 @@ const viewInfo = { board: ['投递工作台', '机会清单', '筛选岗位，�
 function badge(job) { const color = ['uncertain', 'review'].includes(job.state) ? 'red' : ['resume_ready', 'reply_review'].includes(job.state) ? 'amber' : ['waiting_reply', 'resume_sent'].includes(job.state) ? 'green' : ''; return `<span class="badge ${color}">${labels[job.state] || esc(job.state)}</span>`; }
 viewInfo.submitted = ['已打招呼', '已打招呼', '查看岗位的招呼状态和 HR 回复。'];
 function toast(message, error = false) { const box = $('#toast'); box.textContent = message; box.classList.toggle('error', error); box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => box.hidden = true, error ? 10000 : 4500); }
-async function api(path, body) {
-  const response = await fetch(`/api${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-Session-Token': token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+function browserNeedsVerification() { return state.browser.url === 'https://www.zhipin.com/web/passport/zp/verify.html'; }
+async function api(path, body, sessionToken = token) {
+  const response = await fetch(`/api${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-Session-Token': sessionToken, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error || '操作失败'), { status: response.status });
+  if (!response.ok) throw Object.assign(new Error(result.error || '操作失败'), { status: response.status, code: result.code });
   return result;
+}
+async function renewSettingsSession(mode) {
+  const response = await fetch('/', { cache: 'no-store' });
+  if (!response.ok) throw new Error('暂时无法恢复会话，请稍后再修改设置');
+  const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+  const newToken = page.querySelector('meta[name="session-token"]')?.content;
+  if (!newToken) throw new Error('暂时无法恢复会话，请稍后再修改设置');
+  const workspace = await api('/state', undefined, newToken);
+  if (workspace.mode !== mode) throw new Error('工作区已切换，请刷新本地面板后再修改设置');
+  token = newToken;
 }
 async function refresh(render = true) {
   state = await api('/state');
   const failure = state.events.find(event => ['blocked', 'uncertain', 'error', 'auto_stopped'].includes(event.kind));
   if (lastFailureId !== undefined && failure && failure.id !== lastFailureId) toast(failure.detail, true);
   lastFailureId = failure?.id || 0;
-  $('#connection-status').textContent = state.browser.warning ? '● 浏览器页面异常' : state.auto?.running ? '● 正在筛选岗位' : state.runner.busy ? '● 正在处理任务' : state.runner.monitoring ? '● 正在检查回复' : '● 本地服务已连接';
+  $('#connection-status').textContent = browserNeedsVerification() ? '● BOSS 待验证' : state.browser.warning ? '● 浏览器页面异常' : state.auto?.running ? '● 正在筛选岗位' : state.runner.busy ? '● 正在处理任务' : state.runner.monitoring ? '● 正在检查回复' : '● 本地服务已连接';
   $('#nav-count').textContent = state.candidateIds.length;
   $('#submitted-count').textContent = state.submittedIds?.length || 0;
   $('#mode-button').textContent = state.mode === 'demo' ? '返回真实工作区' : '体验本地演示';
@@ -112,16 +123,28 @@ function board() {
     <section class="panel detail-panel" id="job-detail">${detail()}</section>
   </div>`;
   const report = state.auto.report;
-  const summary = state.auto.phase === 'ready' ? `筛选完成 · 共 ${jobs.length} 个岗位` : state.auto.phase === 'idle' ? `共 ${jobs.length} 个岗位` : esc(state.auto.message);
+  const coverage = new Map();
+  for (const row of report?.coverage || []) {
+    const district = row.district || '不限区县';
+    const totals = coverage.get(district) || { scanned: 0, limit: 0 };
+    totals.scanned += row.scanned;
+    totals.limit += row.limit;
+    coverage.set(district, totals);
+  }
+  const coverageSummary = [...coverage].map(([district, { scanned, limit }]) => `${district} ${scanned}/${limit}`).join('，');
+  const summary = browserNeedsVerification() ? '请在 BOSS 浏览器窗口完成安全验证后重新搜索'
+    : state.auto.phase === 'ready' ? `筛选完成 · 共 ${jobs.length} 个岗位` : state.auto.phase === 'idle' ? `共 ${jobs.length} 个岗位` : esc(state.auto.message);
   return `<section class="panel filter-panel" aria-labelledby="search-title">
     <div class="panel-heading"><h2 id="search-title">筛选岗位</h2><button type="button" class="button primary" data-action="screen" ${busy ? 'disabled' : ''}>搜索并筛选</button></div>
     <div class="search-options">
       <form id="search-filters-form" class="district-form">
         <label for="districts">区县</label><input id="districts" type="text" value="${esc(state.config.districts.join('，'))}" placeholder="余杭区，西湖区" aria-describedby="district-help">
         <button class="button secondary small" type="submit" ${busy ? 'disabled' : ''}>应用</button>
-        <small id="district-help" class="muted filter-help">逗号分隔，留空不限。</small>
+        <small id="district-help" class="muted filter-help">逗号分隔，各区县单独计算 JD 额度。留空不限区县。</small>
       </form>
-      <div class="search-summary"><span>${salaryRangeLabel(state.config)}</span>${report ? `<a href="#screen-report">本次过滤 ${report.excluded.length} 个</a>` : ''}</div>
+      <div class="search-summary"><span>${salaryRangeLabel(state.config)}</span>${report ? `<a href="#screen-report">本次过滤 ${report.excluded.length} 个</a>` : ''}
+        ${coverageSummary ? `<span class="muted" id="jd-coverage">本次 JD 读取 ${esc(coverageSummary)}</span>` : ''}
+      </div>
     </div>
   </section>
   <section class="panel candidate-panel" aria-labelledby="candidate-title">
@@ -149,7 +172,7 @@ function detail() {
 function settings() {
   const c = state.config;
   const useHttpAgent = c.recruitingEmailProvider === 'http';
-  return `<form id="settings-form">
+  return `<form id="settings-form" data-mode="${esc(state.mode)}">
     <div class="settings-feedback"><span id="settings-status" role="status">修改后自动保存</span></div>
     <div class="settings-grid">
       <section class="panel" aria-labelledby="filter-settings-title">
@@ -171,7 +194,7 @@ function settings() {
           <div class="field-help">按字面匹配，“非驻场”也会命中“驻场”。多个词用逗号分隔。</div>
           <div class="form-row">
             <div><label for="max-inactive-days">招聘者不活跃过滤 / 天</label><input id="max-inactive-days" type="number" min="0" max="365" value="${c.maxInactiveDays}" required></div>
-            <div><label for="auto-scan-limit">单次筛选读取 JD 上限</label><input id="auto-scan-limit" type="number" min="1" max="200" value="${c.autoScanLimit}" required></div>
+            <div><label for="auto-scan-limit">单次筛选读取 JD 上限</label><input id="auto-scan-limit" type="number" min="1" step="1" value="${c.autoScanLimit}" aria-describedby="auto-scan-limit-help" required><div id="auto-scan-limit-help" class="field-help">每个区县各用此额度，按关键词平分。留空区县时全体岗位共用一份额度。保存后从下一次搜索生效。</div></div>
           </div>
           <div class="field-help">不活跃天数填 0 关闭，BOSS 未显示活跃状态时保留岗位。</div>
         </div>
@@ -337,6 +360,13 @@ async function action(name, id) {
       case 'visible': await api('/browser', { headless: false }); toast('已打开浏览器窗口，请在窗口内操作登录。'); break;
       case 'reset-job': await api('/jobs/reset', { id }); toast('已返回草稿，请重新核对。'); break;
       case 'screen':
+        if (settingsDirty || settingsSave) {
+          toast('正在等待筛选设置保存…');
+          if (!(await flushSettings())) {
+            toast('筛选设置尚未保存，请返回「求职与 AI 设置」检查后再搜索。', true);
+            return;
+          }
+        }
         state = await api('/jobs/screen', {});
         checked.clear(); selected = ''; renderContent();
         toast('正在搜索并筛选岗位'); break;
@@ -402,7 +432,7 @@ function settingsRequest(form) {
   const config = { ...state.config, profile: $('#profile').value, profileConfirmed: $('#profile-confirmed').checked, keywords: listValue('#keywords'), cities: listValue('#cities'), minSalaryK: Number($('#min-salary').value), maxSalaryK: Number($('#max-salary').value), excludes: listValue('#excludes'), jdExcludes: listValue('#jd-excludes'), maxInactiveDays: Number($('#max-inactive-days').value), autoScanLimit: Number($('#auto-scan-limit').value), defaultGreeting: $('#default-greeting').value, greetingMode: $('#greeting-mode').value, resumeName: $('#resume-name').value.trim(), batchLimit: Number($('#batch-limit').value), pollSeconds: Number($('#poll-seconds').value), autoResume: $('#auto-resume').checked, ai: { enabled: $('#ai-enabled').checked, baseUrl: $('#ai-url').value.trim(), model: $('#ai-model').value.trim() } };
   if ($('#recruiting-email-provider')) config.recruitingEmailProvider = $('#recruiting-email-provider').value;
   if (config.recruitingEmailProvider === 'http' && $('#recruiting-agent-url')) config.recruitingEmailAgentUrl = $('#recruiting-agent-url').value.trim();
-  return { config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,
+  return { mode: form.dataset.mode, config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,
     recruitingAgentToken: config.recruitingEmailProvider === 'http' ? $('#recruiting-agent-token')?.value : undefined,
     clearRecruitingAgentToken: config.recruitingEmailProvider === 'http' && $('#clear-recruiting-agent-token')?.checked };
 }
@@ -419,6 +449,7 @@ async function flushSettings() {
   const form = settingsForm, status = form.querySelector('#settings-status');
   settingsSave = (async () => {
     let retries = 0;
+    let renewedSession = false;
     while (settingsDirty) {
       const invalid = form.querySelector('input:invalid');
       if (invalid) {
@@ -446,6 +477,17 @@ async function flushSettings() {
       } catch (error) {
         const hasNewEdits = settingsDirty;
         settingsDirty = true;
+        if (error.code === 'session_expired' && !renewedSession) {
+          renewedSession = true;
+          status.textContent = '正在恢复会话…';
+          try {
+            await renewSettingsSession(body.mode);
+            continue;
+          } catch (renewalError) {
+            status.textContent = '保存失败：' + renewalError.message;
+            return false;
+          }
+        }
         if (error.status === 409 && retries < 3) {
           status.textContent = '服务暂时忙碌，正在等待重试…';
           await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** retries++));

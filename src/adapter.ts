@@ -1,4 +1,4 @@
-import { PLATFORM_GREETING_CONFIRMATION_MS, readPlatformReceipt } from './platform-receipt.js';
+import { PLATFORM_CONTACT_SETTLING_MS, PLATFORM_GREETING_CONFIRMATION_MS, readPlatformContactState, readPlatformReceipt } from './platform-receipt.js';
 import { searchUrls } from './search.js';
 import { filterIssues } from './filters.js';
 import type { Page, ElementHandle } from 'puppeteer-core';
@@ -55,19 +55,25 @@ export class BossAdapter implements Adapter {
     const limited = await page.evaluate(() => /操作过于频繁|账号异常|今日沟通.*上限|访问异常/.test(document.body.innerText));
     if (limited) throw new ReviewError('页面提示账号或操作限制，任务已停止');
   }
-  async inspect(url?: string) {
+  async inspect(url?: string, readDescription?: (address: Pick<Job, 'location' | 'workAddress'>) => boolean) {
     const page = url ? await this.manager.navigate(bossPageUrl(url)) : await this.manager.current();
     const s = this.settings().selectors;
     await this.guard(page, s);
     // Wait for the actual content, not networkidle or a fixed multi-second delay.
     if (/\/job_detail\//.test(page.url())) await page.waitForSelector(s.jobTitle, { timeout: 8000 });
+    const address = { location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '' };
+    const details = {
+      url: page.url(), title: await text(page, s.jobTitle), company: await text(page, s.company),
+      recruiter: (await text(page, s.recruiter)).split(/\n/)[0].trim(), recruiterActivity: await text(page, s.recruiterActivity), salary: await text(page, s.salary), ...address,
+      description: !readDescription || readDescription(address) ? (await texts(page, s.description)).join('\n') : undefined,
+    };
+    if (readDescription) return details;
     const counts: Record<string, number | string> = {};
     for (const [name, selector] of Object.entries(s)) {
       try { counts[name] = await countVisible(page, selector); } catch { counts[name] = '无效 CSS 选择器'; }
     }
     return {
-      url: page.url(), title: await text(page, s.jobTitle), company: await text(page, s.company),
-      recruiter: (await text(page, s.recruiter)).split(/\n/)[0].trim(), recruiterActivity: await text(page, s.recruiterActivity), salary: await text(page, s.salary), location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '', description: (await texts(page, s.description)).join('\n'),
+      ...details,
       diagnostics: { url: page.url().split('?')[0], counts, chatIdentity: await texts(page, s.chatIdentity), incomingPreview: (await texts(page, s.incoming)).slice(-3) },
     };
   }
@@ -81,7 +87,7 @@ export class BossAdapter implements Adapter {
     }), s.jobLink);
     return links.flatMap(value => { try { return [{ ...value, url: jobUrl(value.url) }]; } catch { return []; } });
   }
-  async discover(config: Config, checkpoint: () => void) {
+  async discover(config: Config, checkpoint: () => void, candidateLimit = config.autoScanLimit) {
     const found = new Map<string, { url: string; title: string }>();
     for (const url of searchUrls(config)) {
       checkpoint();
@@ -94,7 +100,7 @@ export class BossAdapter implements Adapter {
         throw error;
       }
       let stable = 0;
-      for (let turn = 0; turn < 12 && found.size < config.autoScanLimit; turn++) {
+      for (let turn = 0; turn < 12 && found.size < candidateLimit; turn++) {
         checkpoint(); await this.guard(page, s);
         const links = await page.$$eval(s.jobCard, (cards, selector) => cards.flatMap(card => {
           const link = card.querySelector<HTMLAnchorElement>(selector);
@@ -103,7 +109,7 @@ export class BossAdapter implements Adapter {
         const before = found.size;
         for (const link of links) { try { const clean = jobUrl(link.url); found.set(clean, { ...link, url: clean }); } catch { /* Ignore non-job links. */ } }
         stable = found.size === before ? stable + 1 : 0;
-        if (stable >= 2 || found.size >= config.autoScanLimit) break;
+        if (stable >= 2 || found.size >= candidateLimit) break;
         const count = links.length;
         await page.evaluate(selector => {
           const cards = document.querySelectorAll(selector), last = cards[cards.length - 1];
@@ -111,11 +117,11 @@ export class BossAdapter implements Adapter {
         }, s.jobCard);
         await waitUntil(async () => (await page.$$(s.jobCard)).length > count || false, 1500).catch(() => {});
       }
-      if (found.size >= config.autoScanLimit) break;
+      if (found.size >= candidateLimit) break;
     }
-    checkpoint(); return [...found.values()].slice(0, config.autoScanLimit);
+    checkpoint(); return [...found.values()].slice(0, candidateLimit);
   }
-  private async verifyJob(page: Page, job: Job, s: Selectors) {
+  private async verifyJobIdentity(page: Page, job: Job, s: Selectors) {
     await this.guard(page, s);
     if (jobUrl(page.url()) !== job.url) throw new ReviewError('当前页面与待联系职位不一致');
     await page.waitForSelector(s.jobTitle);
@@ -123,6 +129,9 @@ export class BossAdapter implements Adapter {
     if (!job.title || !job.company || compact(title) !== compact(job.title) || compact(company) !== compact(job.company)) throw new ReviewError('职位或公司与清单不一致，请重新读取并核对岗位');
     const recruiter = (await text(page, s.recruiter)).split(/\n/)[0].trim();
     if (job.recruiter && compact(recruiter) !== compact(job.recruiter)) throw new ReviewError('招聘者已变化，请人工核对');
+  }
+  private async verifyJob(page: Page, job: Job, s: Selectors) {
+    await this.verifyJobIdentity(page, job, s);
     const description = (await texts(page, s.description)).join('\n');
     if (!description.trim()) throw new ReviewError('未读取到完整 JD，停止联系');
     const issues = filterIssues({ ...job, description, salary: await text(page, s.salary), location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '', recruiterActivity: await text(page, s.recruiterActivity) }, this.settings());
@@ -164,6 +173,9 @@ export class BossAdapter implements Adapter {
     try {
       const browser = this.manager.browser!;
       const existing = new Set((await browser.pages()).map(p => p.target()));
+      const contact = { jobUrl: job.url, startChat: s.startChat };
+      let contactChangedAt: number | undefined;
+      let reloadedContact = false;
       await button.click();
       const result = await waitUntil(async () => {
         checkpoint();
@@ -171,12 +183,30 @@ export class BossAdapter implements Adapter {
         const popup = pages.find(p => !existing.has(p.target()) && p.url().startsWith('https://www.zhipin.com/'));
         if (popup) { page = popup; this.manager.page = page; }
         await this.guard(page, s);
-        const receipt = await page.evaluate(readPlatformReceipt, { company: job.company, recruiter: job.recruiter });
+        const receipt = await page.evaluate(readPlatformReceipt, { company: job.company, recruiter: job.recruiter, jobUrl: job.url, startChat: s.startChat });
         if (receipt) return { chatUrl: 'https://www.zhipin.com/web/geek/chat', evidence: receipt };
         const sentText = await text(page, s.greetingSent);
         if (/已.*发送|打招呼成功/.test(sentText)) return { chatUrl: '', evidence: `平台确认：${sentText}` };
         const outgoing = await texts(page, s.outgoing);
         if (outgoing.length) return { chatUrl: page.url().includes('/web/geek/chat') ? page.url() : '', evidence: `已显示发出消息：${outgoing.at(-1)}` };
+        if (config.greetingMode === 'platform' && job.recruiter) {
+          const changed = await page.evaluate(readPlatformContactState, contact);
+          if (!changed) contactChangedAt = undefined;
+          else if (reloadedContact) {
+            await this.verifyJobIdentity(page, job, s);
+            if (await page.evaluate(readPlatformContactState, contact)) {
+              return { chatUrl: '', evidence: 'BOSS 岗位刷新后仍显示“继续沟通”，已核对该岗位与招聘者' };
+            }
+          } else {
+            contactChangedAt ??= Date.now();
+            if (Date.now() - contactChangedAt >= PLATFORM_CONTACT_SETTLING_MS) {
+              checkpoint();
+              await page.reload({ waitUntil: 'domcontentloaded', timeout: 8000 });
+              reloadedContact = true;
+              return false;
+            }
+          }
+        }
         if (await countVisible(page, s.input)) {
           if (config.greetingMode === 'platform') return false;
           await this.verifyChat(page, job, s);

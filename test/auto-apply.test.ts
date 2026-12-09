@@ -100,6 +100,44 @@ test('screening deduplicates confirmed submissions even when a URL has new track
   } finally { f.close(); }
 });
 
+test('JD screening splits the limit per keyword and independently fills each district', async () => {
+  const f = fixture();
+  try {
+    f.store.saveConfig({ ...f.store.config(), keywords: ['Python', 'SQL', 'Python'], districts: ['余杭区', '西湖区', '余杭'], autoScanLimit: 5 });
+    const queried: string[] = [], descriptionsRead: string[] = [];
+    const python = ['other', 'y1', 'y2', 'y3', 'y4', 'y5', 'y6', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6'];
+    const sql = ['y1', 'y4', 'w1', 'w4'];
+    f.adapter.discover = async config => {
+      assert.equal(config.keywords.length, 1);
+      queried.push(config.keywords[0]);
+      return (config.keywords[0] === 'Python' ? python : sql).map(key => ({ url: `https://www.zhipin.com/job_detail/${key}.html` }));
+    };
+    f.adapter.inspect = async (url, readDescription) => {
+      const key = url!.match(/\/(\w+)\.html/)![1];
+      const district = key.startsWith('y') ? '余杭区' : key.startsWith('w') ? '西湖区' : '滨江区';
+      const location = { location: `杭州·${district}` };
+      const read = readDescription?.(location);
+      if (read) descriptionsRead.push(key);
+      return { ...location, title: 'Python / SQL 工程师', company: `公司-${key}`, recruiter: 'HR', salary: '20K',
+        description: read ? (key === 'y2' ? 'Python 教程，短期岗位' : 'Python / SQL 长期岗位') : undefined };
+    };
+    await f.auto.screen();
+    assert.deepEqual(queried, ['Python', 'SQL']);
+    assert.deepEqual(descriptionsRead, ['y1', 'y2', 'y3', 'y4', 'y5', 'w1', 'w2', 'w3', 'w4', 'w5'],
+      'shared results fill the SQL quota while the remaining Python results fill its quota');
+    assert.equal(f.auto.status().scanned, 10);
+    assert.deepEqual(f.store.screenReport()?.coverage, [
+      { keyword: 'Python', district: '余杭区', limit: 3, scanned: 3 },
+      { keyword: 'Python', district: '西湖区', limit: 3, scanned: 3 },
+      { keyword: 'SQL', district: '余杭区', limit: 2, scanned: 2 },
+      { keyword: 'SQL', district: '西湖区', limit: 2, scanned: 2 },
+    ]);
+    assert.equal(f.auto.candidateIds().length, 9, 'JD exclusions still count against the reading quota');
+    assert.deepEqual(f.auto.status().report?.excluded.map(row => row.issues[0].rule), ['区县不匹配', 'JD 排除词']);
+    assert.deepEqual(f.calls.greeted, []);
+  } finally { f.close(); }
+});
+
 test('JD rules default to all three requested words and also protect manual queues', () => {
   const f = fixture();
   try {

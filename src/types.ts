@@ -46,7 +46,7 @@ export const configSchema = z.object({
   excludes: z.array(z.string()).default([]),
   jdExcludes: z.array(z.string().trim().min(1).max(100)).max(100).default(['短期', '外派', '驻场']),
   maxInactiveDays: z.number().int().min(0).max(365).default(7),
-  autoScanLimit: z.number().int().min(1).max(200).default(50),
+  autoScanLimit: z.number().int().min(1).default(50),
   defaultGreeting: z.string().max(500).default('您好，我对这个岗位很感兴趣，希望有机会进一步沟通。'),
   resumeName: z.string().max(200).default(''),
   browserPath: z.string().default(''),
@@ -71,6 +71,7 @@ export interface ScreenReport {
   startedAt: string;
   reviewedJobIds?: string[];
   excluded: Array<{ jobId: string; issues: FilterIssue[] }>;
+  coverage?: Array<{ district: string; keyword: string; limit: number; scanned: number }>;
 }
 export interface RecruitingContact {
   email: string;
@@ -95,8 +96,8 @@ export interface Job {
 export interface Incoming { fingerprint: string; text: string }
 export interface GreetingResult { chatUrl: string; evidence: string }
 export interface Adapter {
-  discover?(config: Config, checkpoint: () => void): Promise<Array<{ url: string; title?: string }>>;
-  inspect(url?: string): Promise<Partial<Job> & { diagnostics?: unknown }>;
+  discover?(config: Config, checkpoint: () => void, candidateLimit?: number): Promise<Array<{ url: string; title?: string }>>;
+  inspect(url?: string, readDescription?: (address: Pick<Job, 'location' | 'workAddress'>) => boolean): Promise<Partial<Job> & { diagnostics?: unknown }>;
   collect(url: string): Promise<Array<Partial<Job> & { url: string }>>;
   greet(job: Job, config: Config, checkpoint: () => void): Promise<GreetingResult>;
   messages(job: Job, config: Config): Promise<Incoming[]>;

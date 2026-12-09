@@ -3,9 +3,13 @@ import { configSchema, type Config } from './types.js';
 
 // Public city names/codes copied from get_jobs boss_option, not account configuration.
 const cities: Record<string, string> = JSON.parse(readFileSync(new URL('./boss-cities.json', import.meta.url), 'utf8'));
+export function searchKeywords(input: Pick<Config, 'keywords'>): string[] {
+  return [...new Set(input.keywords.map(word => word.trim()).filter(Boolean))];
+}
+
 export function searchUrls(input: Config): string[] {
   const config = configSchema.parse(input);
-  const keywords = [...new Set(config.keywords.map(word => word.trim()).filter(Boolean))];
+  const keywords = searchKeywords(config);
   if (!keywords.length) throw new Error('请先在设置中填写目标岗位关键词');
   const codes = config.cities.length ? config.cities.map(city => {
     const name = city.trim().replace(/市$/, '');
