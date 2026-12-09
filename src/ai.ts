@@ -8,13 +8,21 @@ const analysisSchema = z.object({
   gaps: z.array(z.string().max(500)).max(8),
   greeting: z.string().min(1).max(300),
 });
+export function aiBaseUrl(value: string) {
+  let base: URL;
+  try { base = new URL(value); }
+  catch { throw new Error('兼容接口基础地址格式无效，请填写完整网址，例如 https://example.com/v1。'); }
+  if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname))) throw new Error('兼容接口基础地址须使用 HTTPS，本机可使用 HTTP。');
+  if (base.username || base.password || base.search || base.hash) throw new Error('兼容接口基础地址不能包含凭据、查询参数或网页锚点。');
+  return base;
+}
+
 export class AiService {
   key = process.env.BOSS_AI_KEY || '';
   async request(config: Config, system: string, input: unknown): Promise<string> {
     if (!config.ai.enabled || !this.key || !config.ai.model || !config.ai.baseUrl) throw new Error('请先开启 AI，配置服务地址、模型和密钥');
     if (!config.profileConfirmed) throw new Error('请先核对并确认简历事实');
-    const base = new URL(config.ai.baseUrl);
-    if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname))) throw new Error('AI 地址必须使用 HTTPS；本机模型可使用 HTTP');
+    const base = aiBaseUrl(config.ai.baseUrl);
     const endpoint = base.href.replace(/\/$/, '') + '/chat/completions';
     const response = await fetch(endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(45000),

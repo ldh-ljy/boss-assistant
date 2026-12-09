@@ -12,23 +12,31 @@ viewInfo.submitted = ['已打招呼', '已打招呼', '查看岗位的招呼状�
 function toast(message, error = false) { const box = $('#toast'); box.textContent = message; box.classList.toggle('error', error); box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => box.hidden = true, error ? 10000 : 4500); }
 function browserNeedsVerification() { return state.browser.url === 'https://www.zhipin.com/web/passport/zp/verify.html'; }
 async function api(path, body, sessionToken = token) {
-  const response = await fetch(`/api${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'X-Session-Token': sessionToken, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const headers = { 'X-Session-Token': sessionToken };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    if (state?.account) headers['X-Workspace'] = path === '/settings' ? `${body.mode}:${body.account}` : `${state.mode}:${state.account}`;
+  }
+  const response = await fetch(`/api${path}`, { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error || '操作失败'), { status: response.status, code: result.code });
   return result;
 }
-async function renewSettingsSession(mode) {
+async function renewSettingsSession(mode, account) {
   const response = await fetch('/', { cache: 'no-store' });
   if (!response.ok) throw new Error('暂时无法恢复会话，请稍后再修改设置');
   const page = new DOMParser().parseFromString(await response.text(), 'text/html');
   const newToken = page.querySelector('meta[name="session-token"]')?.content;
   if (!newToken) throw new Error('暂时无法恢复会话，请稍后再修改设置');
   const workspace = await api('/state', undefined, newToken);
-  if (workspace.mode !== mode) throw new Error('工作区已切换，请刷新本地面板后再修改设置');
+  if (workspace.mode !== mode || workspace.account !== account) throw new Error('工作区已切换，请切回原账号后再保存设置');
   token = newToken;
 }
 async function refresh(render = true) {
+  const previous = state;
   state = await api('/state');
+  const workspaceChanged = previous && (state.mode !== previous.mode || state.account !== previous.account);
+  if (workspaceChanged) { checked.clear(); selected = ''; lastFailureId = undefined; }
   const failure = state.events.find(event => ['blocked', 'uncertain', 'error', 'auto_stopped'].includes(event.kind));
   if (lastFailureId !== undefined && failure && failure.id !== lastFailureId) toast(failure.detail, true);
   lastFailureId = failure?.id || 0;
@@ -36,12 +44,15 @@ async function refresh(render = true) {
   $('#nav-count').textContent = state.candidateIds.length;
   $('#submitted-count').textContent = state.submittedIds?.length || 0;
   $('#mode-button').textContent = state.mode === 'demo' ? '返回真实工作区' : '体验本地演示';
+  const accountButton = $('#account-button');
+  accountButton.hidden = state.mode !== 'real';
+  accountButton.textContent = state.account === 'secondary' ? '账号 2 · 切换到账号 1' : '账号 1 · 切换到账号 2';
   $('#mode-notice').classList.toggle('demo', state.mode === 'demo');
   $('#mode-notice').hidden = state.mode !== 'demo';
   $('#mode-notice').textContent = state.mode === 'demo' ? '本地演示：使用隔离浏览器和虚构岗位，网络请求已拦截。演示数据在服务重启后清空。' : '';
   checked = new Set([...checked].filter(id => state.candidateIds.includes(id)));
   const editing = document.activeElement?.matches('textarea,input[type=text],input[type=password],input[type=url],select,[contenteditable=true]');
-  if (render && ['board', 'submitted', 'history'].includes(view) && !editing) renderContent();
+  if (render && (workspaceChanged || (['board', 'submitted', 'history'].includes(view) && !editing))) renderContent();
 }
 function activityLabel(job) {
   let activity = (job.recruiterActivity || '').trim();
@@ -107,7 +118,8 @@ function board() {
     return state.candidateIds.includes(job.id);
   });
   const title = candidates ? '符合条件的岗位' : '已打招呼岗位';
-  const emptyMessage = candidates ? state.auto.running ? '正在查找本次结果…' : '暂无符合条件的岗位。点击「搜索并筛选」开始查找。'
+  const emptyMessage = candidates ? state.auto.running ? '正在查找本次结果…' : ['error', 'paused'].includes(state.auto.phase)
+    ? '本次搜索提前结束，当前没有已筛出的岗位。' : '暂无符合条件的岗位。点击「搜索并筛选」开始查找。'
     : '暂无已打招呼岗位。招呼确认发送后会显示在这里。';
   const busy = state.auto.running || state.runner.running || state.runner.busy;
   const allSelected = jobs.length > 0 && jobs.every(job => checked.has(job.id));
@@ -172,8 +184,8 @@ function detail() {
 function settings() {
   const c = state.config;
   const useHttpAgent = c.recruitingEmailProvider === 'http';
-  return `<form id="settings-form" data-mode="${esc(state.mode)}">
-    <div class="settings-feedback"><span id="settings-status" role="status">修改后自动保存</span></div>
+  return `<form id="settings-form" data-mode="${esc(state.mode)}" data-account="${esc(state.account)}">
+    <div class="settings-feedback"><span id="settings-status" role="status">${state.mode === 'real' ? '账号 1 和账号 2 共用设置，修改后自动保存' : '修改后自动保存'}</span></div>
     <div class="settings-grid">
       <section class="panel" aria-labelledby="filter-settings-title">
         <div class="panel-heading"><h2 id="filter-settings-title">岗位筛选</h2></div>
@@ -194,9 +206,11 @@ function settings() {
           <div class="field-help">按字面匹配，“非驻场”也会命中“驻场”。多个词用逗号分隔。</div>
           <div class="form-row">
             <div><label for="max-inactive-days">招聘者不活跃过滤 / 天</label><input id="max-inactive-days" type="number" min="0" max="365" value="${c.maxInactiveDays}" required></div>
-            <div><label for="auto-scan-limit">单次筛选读取 JD 上限</label><input id="auto-scan-limit" type="number" min="1" step="1" value="${c.autoScanLimit}" aria-describedby="auto-scan-limit-help" required><div id="auto-scan-limit-help" class="field-help">每个区县各用此额度，按关键词平分。留空区县时全体岗位共用一份额度。保存后从下一次搜索生效。</div></div>
+            <div><label for="auto-scan-limit">单次筛选读取 JD 上限</label><input id="auto-scan-limit" type="number" min="1" max="${Number.MAX_SAFE_INTEGER}" step="1" value="${c.autoScanLimit}" aria-describedby="auto-scan-limit-help" required><div id="auto-scan-limit-help" class="field-help">每个区县各用此额度，按关键词平分。留空区县时全体岗位共用一份额度。保存后从下一次搜索生效。</div></div>
           </div>
           <div class="field-help">不活跃天数填 0 关闭，BOSS 未显示活跃状态时保留岗位。</div>
+          <label for="read-interval">搜索与读取岗位间隔 / 秒</label>
+          <input id="read-interval" type="number" min="1.5" max="60" step="0.5" value="${c.readIntervalSeconds}" required>
         </div>
       </section>
       <section class="panel" aria-labelledby="profile-settings-title">
@@ -222,10 +236,13 @@ function settings() {
           <input id="resume-name" type="text" value="${esc(c.resumeName)}" placeholder="张三_自动化工程师_2026.pdf">
           <div class="field-help">填写 BOSS 中显示的完整文件名。</div>
           <div class="form-row">
-            <div><label for="batch-limit">每次联系上限</label><input id="batch-limit" type="number" min="1" max="50" value="${c.batchLimit}" required></div>
+            <div><label for="batch-limit">单次批量打招呼上限</label><input id="batch-limit" type="number" min="1" max="50" step="1" value="${c.batchLimit}" aria-describedby="batch-limit-help" required><div id="batch-limit-help" class="field-help">每次批量操作最多联系的岗位数，可填 1 到 50。</div></div>
             <div><label for="poll-seconds">回复检查间隔 / 秒</label><input id="poll-seconds" type="number" min="30" max="3600" value="${c.pollSeconds}" required></div>
           </div>
           <label class="check"><input id="auto-resume" type="checkbox" ${c.autoResume ? 'checked' : ''}>监听期间，HR 明确索要简历时自动发送指定附件。</label>
+          <label for="greeting-interval">批量打招呼间隔 / 秒</label>
+          <input id="greeting-interval" type="number" min="8" max="120" step="1" value="${c.greetingIntervalSeconds}" required>
+          <div class="field-help">每个招呼处理结束后，至少等待设定时间再处理下一项。</div>
         </div>
       </section>
       <section class="panel" aria-labelledby="ai-settings-title">
@@ -284,6 +301,7 @@ function history() {
 }
 function renderContent() {
   $('#login-button').hidden = view !== 'board' || state.mode !== 'real' || (state.browser.connected && !state.browser.warning);
+  $('#login-button').textContent = state.account === 'secondary' ? '登录 BOSS 账号 2' : '登录 BOSS';
   const report = $('#screen-report');
   const reportScroll = new Map();
   if (report?.dataset.started === state.auto.report?.startedAt && report) {
@@ -330,11 +348,11 @@ async function navigate(name) {
   const [label, title, description] = viewInfo[name]; $('#page-label').textContent = label; $('#page-title').textContent = title; $('#page-description').textContent = description; renderContent();
   if (saving) {
     if (await saving) await refresh();
-    else if (view !== 'settings') toast('部分设置尚未保存，返回设置页即可继续修改。', true);
+    else if (view !== 'settings') showSettingsFailure();
   }
 }
 async function action(name, id) {
-  if (view === 'settings' && name === 'demo' && !(await flushSettings())) return;
+  if (view === 'settings' && name === 'demo' && !(await flushSettings())) { showSettingsFailure(); return; }
   if (name === 'toggle-timeline') {
     timelineExpanded = !timelineExpanded;
     renderContent();
@@ -345,28 +363,39 @@ async function action(name, id) {
   if (name === 'import') { $('#import-dialog').showModal(); return; }
   if (name === 'reconcile') { reconcileId = id; $('#reconcile-note').value = ''; $('#reconcile-dialog').showModal(); return; }
   if (name === 'export') {
-    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), mode: state.mode, jobs: state.jobs, events: state.events }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `求职记录-${new Date().toISOString().slice(0, 10)}.json`; link.click(); URL.revokeObjectURL(url); return;
+    const account = state.mode === 'demo' ? '演示' : state.account === 'secondary' ? '账号2' : '账号1';
+    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), mode: state.mode, account, jobs: state.jobs, events: state.events }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `求职记录-${account}-${new Date().toISOString().slice(0, 10)}.json`; link.click(); URL.revokeObjectURL(url); return;
   }
   // Pause remains available while another request is waiting for the browser.
   if (name === 'pause') { await api('/pause', {}); toast('已请求暂停；已发出的操作会先核实结果。'); await refresh(); return; }
   if (pending) { toast('上一项操作还在进行，请稍候。'); return; }
   pending = true;
   try {
+    if (['screen', 'greet-selected'].includes(name) && (settingsDirty || settingsSave)) {
+      toast(name === 'screen' ? '正在等待筛选设置保存…' : '正在等待设置保存…');
+      if (!(await flushSettings())) {
+        showSettingsFailure();
+        return;
+      }
+    }
     if (['visible', 'demo', 'inspect-job', 'check', 'analyze', 'resume'].includes(name)) toast('正在处理，请稍候…');
     switch (name) {
       case 'refresh': await refresh(); break;
+      case 'account': {
+        if (settingsForm?.dataset.account === state.account && !(await flushSettings())) {
+          showSettingsFailure();
+          return;
+        }
+        await api('/account', { account: state.account === 'primary' ? 'secondary' : 'primary' });
+        await refresh();
+        toast(state.account === 'secondary' ? '已切换到账号 2，请打开独立浏览器登录。' : '已切换到账号 1。');
+        return;
+      }
       case 'demo': await api('/mode', { mode: state.mode === 'demo' ? 'real' : 'demo' }); selected = ''; checked.clear(); await refresh(); renderContent(); toast(state.mode === 'demo' ? '已进入隔离的本地演示。可以筛选岗位后勾选打招呼。' : '已返回真实工作区'); break;
       case 'visible': await api('/browser', { headless: false }); toast('已打开浏览器窗口，请在窗口内操作登录。'); break;
       case 'reset-job': await api('/jobs/reset', { id }); toast('已返回草稿，请重新核对。'); break;
       case 'screen':
-        if (settingsDirty || settingsSave) {
-          toast('正在等待筛选设置保存…');
-          if (!(await flushSettings())) {
-            toast('筛选设置尚未保存，请返回「求职与 AI 设置」检查后再搜索。', true);
-            return;
-          }
-        }
         state = await api('/jobs/screen', {});
         checked.clear(); selected = ''; renderContent();
         toast('正在搜索并筛选岗位'); break;
@@ -417,6 +446,7 @@ document.addEventListener('change', async event => {
     const file = input.files[0];
     if (file.size > 10 * 1024 * 1024) { toast('文件超过10MB', true); return; }
     const reader = new FileReader();
+    reader.onerror = () => toast('无法读取所选简历，请重新选择 PDF、DOCX 或 TXT 文件。', true);
     reader.onload = async () => { try { if (!(await flushSettings())) return; const result = await api('/profile/import', { name: file.name, data: reader.result.split(',')[1] }); if (view !== 'settings') return; $('#profile').value = result.text; $('#profile-confirmed').checked = false; scheduleSettings(); toast(result.truncated ? '已导入前30000字，请核对。' : '已提取文字，请核对后勾选确认。'); } catch (error) { toast(error.message, true); } };
     reader.readAsDataURL(file);
   }
@@ -431,8 +461,10 @@ function settingsRequest(form) {
   const listValue = id => $(id).value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
   const config = { ...state.config, profile: $('#profile').value, profileConfirmed: $('#profile-confirmed').checked, keywords: listValue('#keywords'), cities: listValue('#cities'), minSalaryK: Number($('#min-salary').value), maxSalaryK: Number($('#max-salary').value), excludes: listValue('#excludes'), jdExcludes: listValue('#jd-excludes'), maxInactiveDays: Number($('#max-inactive-days').value), autoScanLimit: Number($('#auto-scan-limit').value), defaultGreeting: $('#default-greeting').value, greetingMode: $('#greeting-mode').value, resumeName: $('#resume-name').value.trim(), batchLimit: Number($('#batch-limit').value), pollSeconds: Number($('#poll-seconds').value), autoResume: $('#auto-resume').checked, ai: { enabled: $('#ai-enabled').checked, baseUrl: $('#ai-url').value.trim(), model: $('#ai-model').value.trim() } };
   if ($('#recruiting-email-provider')) config.recruitingEmailProvider = $('#recruiting-email-provider').value;
+  config.readIntervalSeconds = Number($('#read-interval').value);
+  config.greetingIntervalSeconds = Number($('#greeting-interval').value);
   if (config.recruitingEmailProvider === 'http' && $('#recruiting-agent-url')) config.recruitingEmailAgentUrl = $('#recruiting-agent-url').value.trim();
-  return { mode: form.dataset.mode, config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,
+  return { mode: form.dataset.mode, account: form.dataset.account, config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,
     recruitingAgentToken: config.recruitingEmailProvider === 'http' ? $('#recruiting-agent-token')?.value : undefined,
     clearRecruitingAgentToken: config.recruitingEmailProvider === 'http' && $('#clear-recruiting-agent-token')?.checked };
 }
@@ -441,6 +473,23 @@ function scheduleSettings() {
   settingsForm.querySelector('#settings-status').textContent = '等待自动保存…';
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(flushSettings, 450);
+}
+function showSettingsFailure() {
+  const message = settingsForm?.querySelector('#settings-status')?.textContent || '设置尚未保存，请返回设置页检查。';
+  if ($('#toast').hidden || $('#toast').textContent !== message) toast(message, true);
+}
+function invalidFieldMessage(form, field) {
+  const label = form.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent?.trim()
+    || field.labels?.[0]?.textContent?.trim() || '设置项';
+  if (field.validity.valueMissing) return `请填写「${label}」。`;
+  if (field.type === 'url') return `「${label}」格式无效，请填写完整网址，例如 https://example.com。`;
+  if (field.type === 'number') {
+    const unit = field.step === '0.5' ? '数字，以 0.5 为单位' : '整数';
+    const range = field.max ? `${field.min}–${field.max} 的` : `大于等于 ${field.min} 的`;
+    const entered = field.value ? `（当前填写 ${field.value}）` : '';
+    return `设置未保存：${label}须为 ${range}${unit}${entered}。`;
+  }
+  return `请检查「${label}」：${field.validationMessage}`;
 }
 async function flushSettings() {
   clearTimeout(settingsTimer);
@@ -453,7 +502,8 @@ async function flushSettings() {
     while (settingsDirty) {
       const invalid = form.querySelector('input:invalid');
       if (invalid) {
-        status.textContent = `请检查「${invalid.labels[0].textContent}」：${invalid.validationMessage}`;
+        status.textContent = invalidFieldMessage(form, invalid);
+        if (view === 'settings') showSettingsFailure();
         return false;
       }
       const body = settingsRequest(form);
@@ -481,20 +531,22 @@ async function flushSettings() {
           renewedSession = true;
           status.textContent = '正在恢复会话…';
           try {
-            await renewSettingsSession(body.mode);
+            await renewSettingsSession(body.mode, body.account);
             continue;
           } catch (renewalError) {
             status.textContent = '保存失败：' + renewalError.message;
+            if (view === 'settings') showSettingsFailure();
             return false;
           }
         }
-        if (error.status === 409 && retries < 3) {
+        if (error.status === 409 && error.code !== 'workspace_changed' && retries < 3) {
           status.textContent = '服务暂时忙碌，正在等待重试…';
           await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** retries++));
           continue;
         }
         if (hasNewEdits) continue;
         status.textContent = '保存失败：' + error.message;
+        if (view === 'settings') showSettingsFailure();
         return false;
       }
     }

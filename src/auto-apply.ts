@@ -2,6 +2,7 @@ import { Store } from './store.js';
 import { Runner } from './runner.js';
 import { districtName, filterDecisions, matchesDistrict } from './filters.js';
 import { searchKeywords, searchUrls } from './search.js';
+import type { PaceOperation } from './operation-pace.js';
 import { PausedError, jobUrl, type Adapter, type Config, type FilterIssue, type Job, type ScreenReport } from './types.js';
 
 type Analyze = (job: Job, config: Config) => Promise<Partial<Job>>;
@@ -35,7 +36,8 @@ export class AutoApply {
   private report: ScreenReport | null;
   progress = { phase: 'idle', scanned: 0, skipped: 0, greeted: 0, message: '尚未启动一键投递' };
   constructor(readonly store: Store, readonly adapter: Adapter, readonly runner: Runner, readonly settings: () => Config,
-    readonly exclusive: <T>(fn: () => Promise<T>) => Promise<T>) { this.report = store.screenReport(); }
+    readonly exclusive: <T>(fn: () => Promise<T>) => Promise<T>,
+    private readonly paceRead?: PaceOperation) { this.report = store.screenReport(); }
   status() {
     if (!this.running && this.progress.phase === 'monitoring' && !this.runner.monitoring) { this.progress.phase = 'paused'; this.progress.message = '回复监听已停止，请查看操作记录后重新开启'; }
     return { running: this.running, ...this.progress, report: this.report };
@@ -113,6 +115,7 @@ export class AutoApply {
         continue;
       }
       this.progress.phase = 'reading'; this.progress.message = `核对岗位：${job?.title || candidate.title || url}`;
+      await this.paceRead?.(this.checkpoint);
       let placement: ReturnType<typeof positions> | undefined;
       const details = await this.exclusive(() => this.adapter.inspect(url, address => {
         placement = positions(candidate, address);

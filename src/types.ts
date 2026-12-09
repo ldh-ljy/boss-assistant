@@ -7,7 +7,7 @@ export const districtsSchema = z.union([z.string(), z.array(z.string())])
     const districts = parts.map(part => part.trim().replace(/^[【\[]|[】\]]$/g, '').trim()).filter(Boolean);
     return [...new Set(districts)];
   })
-  .pipe(z.array(z.string().max(40)));
+  .pipe(z.array(z.string().max(40, '每个区县名称不能超过 40 个字符。')));
 
 export const selectorsSchema = z.object({
   jobCard: z.string().default('li.job-card-box'),
@@ -36,7 +36,7 @@ export const selectorsSchema = z.object({
   greetingSent: z.string().default('.greet-boss-dialog .greet-boss-header'),
 });
 export const configSchema = z.object({
-  profile: z.string().max(30000).default(''),
+  profile: z.string().max(30000, '简历事实不能超过 30000 个字符。').default(''),
   profileConfirmed: z.boolean().default(false),
   keywords: z.array(z.string()).default([]),
   cities: z.array(z.string()).default([]),
@@ -44,11 +44,13 @@ export const configSchema = z.object({
   minSalaryK: z.number().min(0).max(500).default(0),
   maxSalaryK: z.number().min(0).max(500).default(30),
   excludes: z.array(z.string()).default([]),
-  jdExcludes: z.array(z.string().trim().min(1).max(100)).max(100).default(['短期', '外派', '驻场']),
+  jdExcludes: z.array(z.string().trim().min(1, 'JD 排除关键词不能为空。').max(100, '每个 JD 排除关键词不能超过 100 个字符。')).max(100, 'JD 排除关键词最多可设置 100 个。').default(['短期', '外派', '驻场']),
   maxInactiveDays: z.number().int().min(0).max(365).default(7),
   autoScanLimit: z.number().int().min(1).default(50),
-  defaultGreeting: z.string().max(500).default('您好，我对这个岗位很感兴趣，希望有机会进一步沟通。'),
-  resumeName: z.string().max(200).default(''),
+  readIntervalSeconds: z.number().min(1.5).max(60).refine(value => Number.isInteger(value * 2), '请以 0.5 秒为单位').default(1.5),
+  greetingIntervalSeconds: z.number().int().min(8).max(120).default(8),
+  defaultGreeting: z.string().max(500, '手动招呼模板不能超过 500 个字符。').default('您好，我对这个岗位很感兴趣，希望有机会进一步沟通。'),
+  resumeName: z.string().max(200, '附件简历名称不能超过 200 个字符。').default(''),
   browserPath: z.string().default(''),
   browserCompatibility: z.boolean().default(true),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
@@ -56,7 +58,7 @@ export const configSchema = z.object({
   autoResume: z.boolean().default(false),
   greetingMode: z.enum(['platform', 'compose']).default('platform'),
   recruitingEmailProvider: z.enum(['http', 'claude']).default('http'),
-  recruitingEmailAgentUrl: z.string().trim().max(2000).default(''),
+  recruitingEmailAgentUrl: z.string().trim().max(2000, '邮箱查询 Agent 地址不能超过 2000 个字符。').default(''),
   ai: z.object({
     enabled: z.boolean().default(false),
     baseUrl: z.string().default(''),

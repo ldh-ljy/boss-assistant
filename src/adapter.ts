@@ -1,5 +1,6 @@
 import { PLATFORM_CONTACT_SETTLING_MS, PLATFORM_GREETING_CONFIRMATION_MS, readPlatformContactState, readPlatformReceipt } from './platform-receipt.js';
 import { searchUrls } from './search.js';
+import type { PaceOperation } from './operation-pace.js';
 import { filterIssues } from './filters.js';
 import type { Page, ElementHandle } from 'puppeteer-core';
 import { createHash } from 'node:crypto';
@@ -47,7 +48,7 @@ async function waitUntil<T>(fn: () => Promise<T | false>, timeout = 8000): Promi
   throw new Error('页面状态核实超时');
 }
 export class BossAdapter implements Adapter {
-  constructor(readonly manager: BrowserManager, readonly settings: () => Config) {}
+  constructor(readonly manager: BrowserManager, readonly settings: () => Config, private readonly paceRead?: PaceOperation) {}
   private async guard(page: Page, selectors: Selectors) {
     bossPageUrl(page.url());
     if (await countVisible(page, selectors.challenge)) throw new ReviewError('页面要求安全验证，请切换到可见浏览器处理');
@@ -91,6 +92,7 @@ export class BossAdapter implements Adapter {
     const found = new Map<string, { url: string; title: string }>();
     for (const url of searchUrls(config)) {
       checkpoint();
+      await this.paceRead?.(checkpoint);
       const page = await this.manager.navigate(url), s = config.selectors;
       await this.guard(page, s);
       try { await page.waitForSelector(s.jobCard, { timeout: 10000 }); }
@@ -111,6 +113,7 @@ export class BossAdapter implements Adapter {
         stable = found.size === before ? stable + 1 : 0;
         if (stable >= 2 || found.size >= candidateLimit) break;
         const count = links.length;
+        await this.paceRead?.(checkpoint);
         await page.evaluate(selector => {
           const cards = document.querySelectorAll(selector), last = cards[cards.length - 1];
           last?.scrollIntoView({ block: 'end' }); window.scrollBy(0, innerHeight);

@@ -235,6 +235,71 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
 });
+test('accounts share settings while keeping job history, deduplication and browser profiles separate', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-accounts-'));
+  const { app, runtime, token } = createApp(dir);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    const fields = { url: 'https://www.zhipin.com/job_detail/shared-opening.html', title: 'Python 开发', company: '示例公司', recruiter: '招聘者', description: 'Python 长期岗位', salary: '20K' };
+    const first = runtime.store.add(fields);
+    runtime.settingsStore.saveConfig({ keywords: ['Python'], readIntervalSeconds: 3 });
+    const firstProfile = runtime.patchright.dataDir;
+    runtime.store.update(first.id, { state: 'waiting_reply' });
+    runtime.store.event(first.id, 'greeted', '账号 1 的招呼记录');
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: 'networkidle0' });
+    await page.click('[data-view="history"]');
+    await page.waitForFunction(() => document.querySelector('#history-timeline')?.textContent?.includes('账号 1 的招呼记录'));
+    await page.click('#account-button');
+    await page.waitForFunction(() => document.querySelector('#account-button')?.textContent?.startsWith('账号 2'));
+    assert.notEqual(runtime.patchright.dataDir, firstProfile);
+    assert.equal(runtime.store.jobs().length, 0);
+    assert.deepEqual(runtime.store.events(), []);
+    assert.equal(await page.$eval('#history-timeline', node => node.textContent?.includes('账号 1 的招呼记录')), false);
+    const stale = await fetch(url + '/api/settings/districts', {
+      method: 'POST', headers: { 'X-Session-Token': token, 'X-Workspace': 'real:primary', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ districts: '西湖区' }),
+    });
+    assert.equal(stale.status, 409);
+    assert.deepEqual(runtime.store.config().districts, []);
+    const second = runtime.store.add(fields);
+    assert.notEqual(second.id, first.id);
+    assert.ok(runtime.auto.candidateIds().includes(second.id));
+    assert.equal(runtime.store.submittedIds().size, 0);
+    runtime.store.event(second.id, 'created', '账号 2 的操作记录');
+    await page.click('[data-view="settings"]');
+    await page.waitForSelector('#read-interval');
+    assert.equal(await page.$eval('#read-interval', field => (field as HTMLInputElement).value), '3');
+    for (const [selector, value] of [['#read-interval', '5'], ['#ai-model', 'fixture-model'], ['#ai-key', 'fixture-ai-key'], ['#recruiting-agent-token', 'fixture-agent-token']]) {
+      await page.$eval(selector, (field, value) => {
+        (field as HTMLInputElement).value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }, value);
+    }
+    await page.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存');
+    await page.click('[data-view="history"]');
+    const restarted = new Runtime(dir);
+    try {
+      assert.equal(restarted.account, 'secondary');
+      assert.equal(restarted.real.get(second.id).url, fields.url);
+      assert.equal(restarted.config().readIntervalSeconds, 5);
+    } finally { await restarted.close(); }
+    await page.click('#account-button');
+    await page.waitForFunction(() => document.querySelector('#account-button')?.textContent?.startsWith('账号 1'));
+    assert.equal(runtime.patchright.dataDir, firstProfile);
+    assert.deepEqual([...runtime.store.submittedIds()], [first.id]);
+    assert.equal(await page.$eval('#history-timeline', node => node.textContent?.includes('账号 2 的操作记录')), false);
+    assert.equal(runtime.config().readIntervalSeconds, 5);
+    assert.equal(runtime.config().ai.model, 'fixture-model');
+    const snapshot = await (await fetch(url + '/api/state', { headers: { 'X-Session-Token': token } })).json() as { hasKey: boolean; recruitingEmail: { hasToken: boolean } };
+    assert.equal(snapshot.hasKey, true);
+    assert.equal(snapshot.recruitingEmail.hasToken, true);
+  } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
+});
+
 test('settings autosave preserves drafts, ignores inactive Agent fields and retries a busy service', { timeout: 30000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'boss-settings-'));
   const { app, runtime } = createApp(dir);
@@ -258,9 +323,38 @@ test('settings autosave preserves drafts, ignores inactive Agent fields and retr
     assert.equal(await page.$eval('#max-salary', input => (input as HTMLInputElement).value), '');
     await page.waitForFunction(() => /请/.test(document.querySelector('#settings-status')?.textContent || ''), { timeout: 2000 });
     assert.equal(runtime.store.config().maxSalaryK, 30, 'an empty salary field must not disable the filter');
+    await page.click('[data-view="board"]');
+    await page.click('[data-action="screen"]');
+    await page.waitForFunction(() => /月薪上限/.test(document.querySelector('#toast')?.textContent || ''), { timeout: 3000 });
+    await page.click(settings);
+    assert.match(await page.$eval('#settings-status', el => el.textContent || ''), /月薪上限/);
     await page.type('#max-salary', '28');
     await waitSaved();
     assert.equal(runtime.store.config().maxSalaryK, 28);
+    await page.$eval('#batch-limit', field => {
+      (field as HTMLInputElement).value = '51';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.click('[data-view="board"]');
+    await page.waitForFunction(() => /单次批量打招呼上限须为 1–50 的整数（当前填写 51）/.test(document.querySelector('#toast')?.textContent || ''));
+    assert.equal(runtime.store.config().batchLimit, 5);
+    await page.click(settings);
+    await page.$eval('#batch-limit', field => {
+      (field as HTMLInputElement).value = '50';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await waitSaved();
+    assert.equal(runtime.store.config().batchLimit, 50);
+
+    for (const [field, value] of [['#read-interval', '3.5'], ['#greeting-interval', '15']]) {
+      await page.$eval(field, (element, value) => {
+        (element as HTMLInputElement).value = value;
+        element.dispatchEvent(new Event('input', { bubbles: true }));
+      }, value);
+    }
+    await waitSaved();
+    assert.equal(runtime.store.config().readIntervalSeconds, 3.5);
+    assert.equal(runtime.store.config().greetingIntervalSeconds, 15);
 
     await page.select('#recruiting-email-provider', 'http');
     await page.type('#recruiting-agent-url', 'invalid-url');
@@ -284,7 +378,68 @@ test('settings autosave preserves drafts, ignores inactive Agent fields and retr
     await page.click(settings);
     await page.waitForSelector('#max-salary');
     assert.equal(await page.$eval('#max-salary', input => (input as HTMLInputElement).value), '28');
+    assert.equal(await page.$eval('#read-interval', input => (input as HTMLInputElement).value), '3.5');
+    assert.equal(await page.$eval('#greeting-interval', input => (input as HTMLInputElement).value), '15');
     assert.equal(await page.$eval('#recruiting-email-provider', select => (select as HTMLSelectElement).value), 'claude');
+  } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
+});
+
+test('invalid settings show specific alerts and leave the saved config intact', { timeout: 45000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-settings-validation-'));
+  const { app, runtime } = createApp(dir);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    const page = await browser.newPage();
+    const saved = runtime.settingsStore.config();
+    await page.goto(url, { waitUntil: 'networkidle0' });
+    await page.click('[data-view="settings"]');
+    await page.waitForSelector('#settings-form');
+    const cases: Array<[string, string | boolean, string]> = [
+      ['#min-salary', '-1', '月薪下限 / K须为 0–500'],
+      ['#max-salary', '501', '月薪上限 / K须为 0–500'],
+      ['#min-salary', '31', '月薪下限不能高于上限'],
+      ['#max-inactive-days', '366', '不活跃过滤 / 天须为 0–365'],
+      ['#auto-scan-limit', '0', '单次筛选读取 JD 上限须为'],
+      ['#read-interval', '2.1', '以 0.5 为单位'],
+      ['#greeting-interval', '7', '批量打招呼间隔 / 秒须为 8–120'],
+      ['#batch-limit', '51', '单次批量打招呼上限须为 1–50'],
+      ['#poll-seconds', '3601', '回复检查间隔 / 秒须为 30–3600'],
+      ['#cities', '不存在的城市', '目标城市无法识别'],
+      ['#jd-excludes', '词'.repeat(101), '每个 JD 排除关键词不能超过 100'],
+      ['#profile', '字'.repeat(30001), '简历事实不能超过 30000'],
+      ['#profile-confirmed', true, '简历事实为空'],
+      ['#default-greeting', '字'.repeat(501), '手动招呼模板不能超过 500'],
+      ['#resume-name', '字'.repeat(201), '附件简历名称不能超过 200'],
+      ['#auto-resume', true, '开启自动发简历前，请填写'],
+      ['#ai-url', 'invalid-url', '兼容接口基础地址」格式无效'],
+      ['#ai-url', 'http://example.com/v1', '兼容接口基础地址须使用 HTTPS'],
+      ['#ai-enabled', true, '开启 AI 后须填写兼容接口基础地址和模型名称'],
+      ['#recruiting-agent-url', 'http://example.com/agent', '邮箱查询 Agent 地址须使用 HTTPS'],
+      ['#recruiting-agent-token', 'x'.repeat(4097), '访问令牌不能超过 4096'],
+    ];
+    for (const [selector, value, message] of cases) {
+      const before = await page.$eval(selector, (field, next) => {
+        const input = field as HTMLInputElement;
+        const previous = typeof next === 'boolean' ? input.checked : input.value;
+        if (typeof next === 'boolean') input.checked = next;
+        else input.value = next;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return previous;
+      }, value);
+      await page.waitForFunction(message => {
+        const toast = document.querySelector<HTMLElement>('#toast');
+        return !toast?.hidden && toast?.textContent?.includes(message) && document.querySelector('#settings-status')?.textContent?.includes(message);
+      }, { timeout: 3000 }, message);
+      assert.deepEqual(runtime.settingsStore.config(), saved, selector);
+      await page.$eval(selector, (field, previous) => {
+        const input = field as HTMLInputElement;
+        if (typeof previous === 'boolean') input.checked = previous;
+        else input.value = previous;
+      }, before);
+    }
   } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }
 });
 

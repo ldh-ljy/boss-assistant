@@ -52,12 +52,13 @@ type CompanyQuery = { ref: number; company: string; city: string; jobs: { ref: n
 type CompanyBatch = { query: CompanyQuery; keys: string[]; companyKey: string };
 
 export class RecruitingEmailLookup {
-  token = process.env.BOSS_RECRUITING_AGENT_TOKEN || '';
   private progress = { running: false, completed: 0, total: 0, error: '' };
   private task: Promise<void> = Promise.resolve();
   private controller?: AbortController;
 
-  constructor(private readonly store: Store) {}
+  constructor(private readonly store: Store, private readonly credentials = { token: process.env.BOSS_RECRUITING_AGENT_TOKEN || '' }) {}
+  get token() { return this.credentials.token; }
+  set token(value: string) { this.credentials.token = value; }
 
   status(jobs: Job[]) {
     const cache = this.store.recruitingEmails();
