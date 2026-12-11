@@ -1,4 +1,5 @@
 import { PLATFORM_CONTACT_SETTLING_MS, PLATFORM_GREETING_CONFIRMATION_MS, readPlatformContactState, readPlatformReceipt } from './platform-receipt.js';
+import { readPlatformPageState } from './platform-page-state.js';
 import { searchUrls } from './search.js';
 import type { PaceOperation } from './operation-pace.js';
 import { filterIssues } from './filters.js';
@@ -53,19 +54,27 @@ async function waitUntil<T>(fn: () => Promise<T | false>, timeout = 8000): Promi
 export class PatchrightAdapter implements Adapter {
   constructor(readonly manager: PatchrightManager, readonly settings: () => Config, private readonly paceRead?: PaceOperation) {}
   private async guard(page: Page, selectors: Selectors) {
-    const url = new URL(bossPageUrl(page.url()));
-    if (url.pathname === '/web/passport/zp/verify.html' || await countVisible(page, selectors.challenge)) {
-      throw new ReviewError('BOSS 要求安全验证，请在浏览器窗口完成验证后重试');
+    const { pathname } = new URL(bossPageUrl(page.url()));
+    if (pathname === '/web/passport/zp/verify.html') throw new ReviewError('BOSS 要求安全验证，请在浏览器窗口完成验证后重试');
+    if (pathname.startsWith('/web/user/')) throw new ReviewError('登录已失效，请切换到可见浏览器重新登录');
+    const state = await page.evaluate(readPlatformPageState, selectors);
+    if (state?.kind === 'challenge') throw new ReviewError('BOSS 要求安全验证，请在浏览器窗口完成验证后重试');
+    if (state?.kind === 'restriction') throw new ReviewError(`BOSS ${state.source}提示「${state.reason}」，任务已停止`);
+  }
+  private async waitForJobTitle(page: Page, s: Selectors) {
+    try { await page.waitForSelector(s.jobTitle, { timeout: 8000 }); }
+    catch (error) {
+      if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
+      await this.guard(page, s);
+      throw new ReviewError('岗位详情加载失败或页面无法识别，请查看 BOSS 窗口（未找到岗位标题）');
     }
-    if (/\/web\/user\//.test(page.url())) throw new ReviewError('登录已失效，请切换到可见浏览器重新登录');
-    const limited = await page.evaluate(() => /操作过于频繁|账号异常|今日沟通.*上限|访问异常/.test(document.body.innerText));
-    if (limited) throw new ReviewError('页面提示账号或操作限制，任务已停止');
+    await this.guard(page, s);
   }
   async inspect(url?: string, readDescription?: (address: Pick<Job, 'location' | 'workAddress'>) => boolean) {
     const s = this.settings().selectors;
     try {
       const page = url ? await this.manager.navigate(bossPageUrl(url)) : await this.manager.current();
-      return await this.readJobDetails(page, s, readDescription);
+      return await this.readJobDetails(page, s, readDescription, !!url);
     } catch (error) {
       const page = this.manager.page;
       if (page && !page.isClosed() && navigationInterrupted.test((error as Error).message)) {
@@ -75,10 +84,12 @@ export class PatchrightAdapter implements Adapter {
       throw error;
     }
   }
-  private async readJobDetails(page: Page, s: Selectors, readDescription?: (address: Pick<Job, 'location' | 'workAddress'>) => boolean) {
+  private async readJobDetails(page: Page, s: Selectors, readDescription: ((address: Pick<Job, 'location' | 'workAddress'>) => boolean) | undefined, expectDetail: boolean) {
     await this.guard(page, s);
     // Wait for the actual content, not networkidle or a fixed multi-second delay.
-    if (/\/job_detail\//.test(page.url())) await page.waitForSelector(s.jobTitle, { timeout: 8000 });
+    const isDetail = /\/job_detail\//.test(new URL(page.url()).pathname);
+    if (expectDetail && !isDetail) throw new ReviewError('岗位详情加载失败，页面跳转到了其他位置，请查看 BOSS 窗口');
+    if (isDetail) await this.waitForJobTitle(page, s);
     const address = { location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '' };
     const details = {
       url: page.url(), title: await text(page, s.jobTitle), company: await text(page, s.company),
@@ -114,9 +125,10 @@ export class PatchrightAdapter implements Adapter {
       await this.guard(page, s);
       try { await page.waitForSelector(s.jobCard, { timeout: 10000 }); }
       catch (error) {
+        if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
         await this.guard(page, s);
         if (await page.evaluate(() => /没有找到|暂无相关|暂无职位|没有相关职位/.test(document.body.innerText))) continue;
-        throw error;
+        throw new ReviewError('搜索结果加载失败或页面无法识别，请查看 BOSS 窗口（未找到岗位列表）');
       }
       let stable = 0;
       const visitedCards = new Set<string>();
@@ -173,7 +185,7 @@ export class PatchrightAdapter implements Adapter {
   private async verifyJobIdentity(page: Page, job: Job, s: Selectors) {
     await this.guard(page, s);
     if (jobUrl(page.url()) !== job.url) throw new ReviewError('当前页面与待联系职位不一致');
-    await page.waitForSelector(s.jobTitle);
+    await this.waitForJobTitle(page, s);
     const title = await text(page, s.jobTitle); const company = await text(page, s.company);
     if (!job.title || !job.company || compact(title) !== compact(job.title) || compact(company) !== compact(job.company)) throw new ReviewError('职位或公司与清单不一致，请重新读取并核对岗位');
     const recruiter = (await text(page, s.recruiter)).split(/\n/)[0].trim();

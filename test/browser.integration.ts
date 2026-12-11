@@ -15,6 +15,12 @@ test('real headless browser exercises greeting, HR reply and named attachment us
   try {
     await runtime.switchMode('demo');
     const job = runtime.store.jobs()[0];
+    const originalHtml = runtime.site!.html.bind(runtime.site);
+    runtime.site!.html = url => originalHtml(url)
+      .replace('<div class="job-sec-text">', '<div class="job-sec-text"><span role="alert">诊断访问异常</span>')
+      .replace('</main>', '<div class="toast" style="opacity: 0">操作过于频繁</div></main>');
+    const inspected = await runtime.adapter.inspect(job.url);
+    assert.match(inspected.description || '', /诊断访问异常/);
     await assert.rejects(runtime.runner.sendResume(job.id));
     runtime.runner.queue([job.id]); await runtime.runner.start();
     assert.equal(runtime.store.get(job.id).state, 'waiting_reply', runtime.store.get(job.id).note);

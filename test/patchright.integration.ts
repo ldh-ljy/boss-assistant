@@ -207,10 +207,54 @@ test('Patchright stops JD screening when a detail page redirects to security ver
       }
     });
     await auto.screen();
-    assert.equal(detailRequests, 1);
+    assert.equal(detailRequests, 1, auto.status().message);
     assert.equal(auto.status().phase, 'error');
     assert.match(auto.status().message, /在浏览器窗口完成验证后重试/);
     assert.equal(auto.status().scanned, 0);
+  } finally { auto.stop(); await auto.done; await manager.close(); store.close(); removeTestDir(dir); }
+});
+
+test('JD screening ignores restriction words in content and stops for a visible platform notice', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-restriction-browser-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  store.saveConfig({ keywords: ['Python'], autoScanLimit: 5, jdExcludedKeywords: [] });
+  const config = () => store.config();
+  const adapter = new PatchrightAdapter(manager, config);
+  const runner = new Runner(store, adapter, config, fn => fn());
+  const auto = new AutoApply(store, adapter, runner, config, fn => fn());
+  const requested: string[] = [];
+  const browse = (name: string) => 'https://www.zhipin.com/job_detail/' + name + '.html';
+  const details = (name: string) => `<div class="job-banner"><h1>Python ${name}</h1><span class="salary">20-25K</span></div>
+    <div class="company-name">示例公司</div><div class="boss-info"><span class="name">示例招聘者</span></div>
+    <div class="job-sec-text"><span role="alert">处理访问异常、账号异常与操作过于频繁的告警</span></div>
+    <div class="toast" hidden>今日沟通已达上限</div>`;
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== 'https://www.zhipin.com') { await route.abort(); return; }
+      const name = url.pathname.split('/').at(-1)!.replace(/\.html$/, '');
+      if (url.pathname.startsWith('/job_detail/')) requested.push(name);
+      const body = url.pathname === '/web/geek/jobs'
+        ? ['first', 'second', 'limited', 'unvisited'].map(job => `<li class="job-card-box"><a href="${browse(job)}">Python</a></li>`).join('')
+        : name === 'limited' ? details(name) + '<div role="alertdialog">操作过于频繁，请稍后再试</div>'
+        : name === 'notice' ? details(name) + '<div role="alert">今日沟通次数已达上限</div>'
+        : name === 'error' ? '<main><h1>访问异常</h1></main>'
+        : name === 'captcha' ? '<div class="verify-wrap">安全验证</div>'
+        : name === 'missing' ? '<main>暂时无法加载页面</main>'
+        : details(name);
+      await route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+    });
+    await auto.screen();
+    assert.deepEqual(requested, ['first', 'second', 'limited'], auto.status().message);
+    assert.equal(auto.status().scanned, 2);
+    assert.equal(auto.status().phase, 'error');
+    assert.match(auto.status().message, /BOSS 弹窗提示「操作过于频繁」/);
+    assert.match(String(store.events().find(event => event.kind === 'auto_stopped')?.detail), /操作过于频繁/);
+    await assert.rejects(adapter.inspect(browse('notice')), /提示条提示「今日沟通已达上限」/);
+    await assert.rejects(adapter.inspect(browse('error')), /错误页提示「访问异常」/);
+    await assert.rejects(adapter.inspect(browse('captcha')), /安全验证/);
+    await assert.rejects(adapter.inspect(browse('missing')), /页面无法识别.*未找到岗位标题/);
   } finally { auto.stop(); await auto.done; await manager.close(); store.close(); removeTestDir(dir); }
 });
 
