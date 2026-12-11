@@ -1,7 +1,8 @@
 import puppeteer, { type Browser, type Page, type CDPSession } from 'puppeteer-core';
 import { existsSync, mkdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { bossPageUrl, ReviewError } from './types.js';
+import { readPlatformPageState } from './platform-page-state.js';
+import { bossPageUrl, ReviewError, type PlatformRestriction, type Selectors } from './types.js';
 import { createServer } from 'node:net';
 
 async function reserveDebugPort(): Promise<number> {
@@ -28,9 +29,11 @@ export class BrowserManager {
   mode: 'closed' | 'visible' | 'headless' = 'closed';
   compatibility = false;
   warning = '';
+  restriction: PlatformRestriction | null = null;
   diagnostics: Array<{ at: string; kind: string; detail: string }> = [];
   private sessions = new Map<Page, CDPSession>();
   private prepared = new WeakSet<Page>();
+  private pageStatuses = new WeakMap<Page, number>();
   private tail: Promise<unknown> = Promise.resolve();
   constructor(readonly dataDir: string) {}
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -40,7 +43,7 @@ export class BrowserManager {
   }
   async launch(headless: boolean, executablePath = '', compatibility = false) {
     await this.close();
-    this.compatibility = compatibility; this.warning = ''; this.diagnostics = []; this.prepared = new WeakSet();
+    this.compatibility = compatibility; this.warning = ''; this.restriction = null; this.diagnostics = []; this.prepared = new WeakSet();
     mkdirSync(this.dataDir, { recursive: true });
     const debuggingPort = compatibility ? await reserveDebugPort() : 0;
     this.browser = await puppeteer.launch({
@@ -77,6 +80,12 @@ export class BrowserManager {
       const url = frame.url().split('?')[0].split('#')[0]; this.record('navigation', url);
       if (url.startsWith('https://www.zhipin.com/')) { visitedBoss = true; this.warning = ''; }
       else if (visitedBoss && url === 'about:blank') this.warning = 'BOSS 页面已跳转到空白页，当前不能执行任务。请重新打开登录窗口并检查页面适配诊断。';
+    });
+    page.on('response', response => {
+      if (response.frame() !== page.mainFrame() || response.request().resourceType() !== 'document') return;
+      const status = response.status();
+      this.pageStatuses.set(page, status);
+      if (status === 403) this.record('http_403', response.url().split('?')[0]);
     });
     page.on('pageerror', error => this.record('script_error', (error as Error).name || 'Error'));
     page.on('requestfailed', request => {
@@ -123,11 +132,36 @@ export class BrowserManager {
     await page.screenshot({ path: join(dir, name), fullPage: false });
     return name;
   }
-  status() { return { mode: this.mode, connected: !!this.browser?.connected, url: this.page && !this.page.isClosed() ? this.page.url().split('?')[0] : '', compatibility: this.compatibility, warning: this.warning }; }
+  pageStatus(page: Page) { return this.pageStatuses.get(page); }
+  setRestriction(restriction: PlatformRestriction | null) { this.restriction = restriction; }
+  async detectRestriction(selectors: Selectors): Promise<PlatformRestriction | null> {
+    const page = await this.current();
+    const { pathname } = new URL(bossPageUrl(page.url()));
+    const status = this.pageStatus(page);
+    const url403 = !pathname.startsWith('/job_detail/') && /(?:^|[/_-])403(?:[._/-]|$)/i.test(pathname);
+    const state = await page.evaluate(readPlatformPageState, selectors).catch(() => null);
+    if (state?.kind === 'restriction') {
+      const restriction: PlatformRestriction = {
+        reason: state.reason, source: state.source,
+        ...(status === 403 || url403 || ('status' in state && state.status === 403) ? { status: 403 } : {}),
+        ...('recoveryAt' in state && state.recoveryAt ? { recoveryAt: state.recoveryAt } : {}),
+      };
+      this.restriction = restriction;
+      return restriction;
+    }
+    if (status === 403 || url403) {
+      const restriction: PlatformRestriction = { reason: '访问受限', source: '错误页', status: 403 };
+      this.restriction = restriction;
+      return restriction;
+    }
+    this.restriction = null;
+    return null;
+  }
+  status() { return { mode: this.mode, connected: !!this.browser?.connected, url: this.page && !this.page.isClosed() ? this.page.url().split('?')[0] : '', compatibility: this.compatibility, warning: this.warning, restriction: this.restriction }; }
   async close() {
     const old = this.browser;
     if (old) await old.close();
     this.browser = undefined; this.page = undefined; this.mode = 'closed';
-    this.sessions.clear(); this.warning = '';
+    this.sessions.clear(); this.warning = ''; this.restriction = null;
   }
 }

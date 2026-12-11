@@ -2,14 +2,17 @@ import { chromium, type BrowserContext, type Page } from 'patchright-core';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { findBrowser } from './browser.js';
-import { bossPageUrl, ReviewError } from './types.js';
+import { readPlatformPageState } from './platform-page-state.js';
+import { bossPageUrl, ReviewError, type PlatformRestriction, type Selectors } from './types.js';
 
 export class PatchrightManager {
   context?: BrowserContext;
   page?: Page;
   mode: 'closed' | 'visible' | 'headless' = 'closed';
   warning = '';
+  restriction: PlatformRestriction | null = null;
   diagnostics: Array<{ at: string; kind: string; detail: string }> = [];
+  private pageStatuses = new WeakMap<Page, number>();
   constructor(readonly dataDir: string) {}
   get connected() { return !!this.context; }
   private record(kind: string, detail: string) {
@@ -17,7 +20,7 @@ export class PatchrightManager {
     this.diagnostics = this.diagnostics.slice(-40);
   }
   async launch(headless = false, executablePath = '') {
-    await this.close(); this.diagnostics = [];
+    await this.close(); this.diagnostics = []; this.restriction = null;
     mkdirSync(this.dataDir, { recursive: true });
     const context = await chromium.launchPersistentContext(join(this.dataDir, 'patchright-profile'), {
       executablePath: findBrowser(executablePath), headless, viewport: null, chromiumSandbox: true,
@@ -42,9 +45,40 @@ export class PatchrightManager {
       if (url.startsWith('https://www.zhipin.com/')) { visited = true; this.warning = ''; }
       else if (visited && url === 'about:blank') this.warning = 'BOSS 页面跳转到空白页，任务已不可执行，请查看诊断。';
     });
+    page.on('response', response => {
+      if (response.frame() !== page.mainFrame() || response.request().resourceType() !== 'document') return;
+      const status = response.status();
+      this.pageStatuses.set(page, status);
+      if (status === 403) this.record('http_403', response.url().split(/[?#]/)[0]);
+    });
     page.on('requestfailed', request => {
       if (['document', 'script'].includes(request.resourceType())) this.record('load_failed', `${request.url().split(/[?#]/)[0]} · ${request.failure()?.errorText || 'unknown'}`);
     });
+  }
+  pageStatus(page: Page) { return this.pageStatuses.get(page); }
+  setRestriction(restriction: PlatformRestriction | null) { this.restriction = restriction; }
+  async detectRestriction(selectors: Selectors): Promise<PlatformRestriction | null> {
+    const page = await this.current();
+    const { pathname } = new URL(bossPageUrl(page.url()));
+    const status = this.pageStatus(page);
+    const url403 = !pathname.startsWith('/job_detail/') && /(?:^|[/_-])403(?:[._/-]|$)/i.test(pathname);
+    const state = await page.evaluate(readPlatformPageState, selectors).catch(() => null);
+    if (state?.kind === 'restriction') {
+      const restriction: PlatformRestriction = {
+        reason: state.reason, source: state.source,
+        ...(status === 403 || url403 || ('status' in state && state.status === 403) ? { status: 403 } : {}),
+        ...('recoveryAt' in state && state.recoveryAt ? { recoveryAt: state.recoveryAt } : {}),
+      };
+      this.restriction = restriction;
+      return restriction;
+    }
+    if (status === 403 || url403) {
+      const restriction: PlatformRestriction = { reason: '访问受限', source: '错误页', status: 403 };
+      this.restriction = restriction;
+      return restriction;
+    }
+    this.restriction = null;
+    return null;
   }
   async current() {
     if (!this.context) throw new ReviewError('请先打开 Patchright 登录窗口');
@@ -83,10 +117,10 @@ export class PatchrightManager {
     const dir = join(this.dataDir, 'diagnostics'); mkdirSync(dir, { recursive: true });
     const name = `page-${Date.now()}.png`; await (await this.current()).screenshot({ path: join(dir, name) }); return name;
   }
-  status() { return { engine: 'patchright', mode: this.mode, connected: this.connected, url: this.page && !this.page.isClosed() ? this.page.url().split(/[?#]/)[0] : '', compatibility: false, warning: this.warning }; }
+  status() { return { engine: 'patchright', mode: this.mode, connected: this.connected, url: this.page && !this.page.isClosed() ? this.page.url().split(/[?#]/)[0] : '', compatibility: false, warning: this.warning, restriction: this.restriction }; }
   async close() {
     const context = this.context;
     if (context) await context.close();
-    this.context = undefined; this.page = undefined; this.mode = 'closed'; this.warning = '';
+    this.context = undefined; this.page = undefined; this.mode = 'closed'; this.warning = ''; this.restriction = null;
   }
 }

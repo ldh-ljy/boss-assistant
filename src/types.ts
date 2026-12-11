@@ -69,11 +69,18 @@ export const configSchema = z.object({
 export type Config = z.infer<typeof configSchema>;
 export type Selectors = Config['selectors'];
 export interface FilterIssue { rule: string; detail: string }
+export interface PlatformRestriction {
+  reason: string;
+  source?: string;
+  status?: number;
+  recoveryAt?: string;
+}
 export interface ScreenReport {
   startedAt: string;
   reviewedJobIds?: string[];
   excluded: Array<{ jobId: string; issues: FilterIssue[] }>;
   coverage?: Array<{ district: string; keyword: string; limit: number; scanned: number }>;
+  restriction?: PlatformRestriction;
 }
 export interface RecruitingContact {
   email: string;
@@ -106,6 +113,16 @@ export interface Adapter {
   sendResume(job: Job, config: Config, checkpoint: () => void): Promise<string>;
 }
 export class ReviewError extends Error {}
+export class PlatformRestrictionError extends ReviewError {
+  constructor(readonly restriction: PlatformRestriction) {
+    const { reason, source, status, recoveryAt } = restriction;
+    const recovery = recoveryAt ? `，将于 ${recoveryAt} 恢复正常` : '';
+    const head = status === 403 || reason === '访问受限'
+      ? `BOSS ${status === 403 ? '403 ' : ''}访问受限${reason && reason !== '访问受限' ? `（${reason}）` : ''}`
+      : `BOSS ${source || '页面'}提示「${reason}」`;
+    super(`${head}${recovery}，任务已停止`);
+  }
+}
 export class UncertainError extends Error {}
 export class PausedError extends Error {}
 export function jobUrl(value: string): string {

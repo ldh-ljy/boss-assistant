@@ -1,9 +1,25 @@
+import { setTimeout as sleepMs } from 'node:timers/promises';
 import { Store } from './store.js';
 import { Runner } from './runner.js';
 import { districtName, filterDecisions, matchesDistrict } from './filters.js';
 import { searchKeywords, searchUrls } from './search.js';
 import type { PaceOperation } from './operation-pace.js';
-import { PausedError, jobUrl, type Adapter, type Config, type FilterIssue, type Job, type ScreenReport } from './types.js';
+import { PausedError, PlatformRestrictionError, jobUrl, type Adapter, type Config, type FilterIssue, type Job, type ScreenReport } from './types.js';
+
+export const BATCH_PAUSE_EVERY = 100;
+export const BATCH_PAUSE_MS = 5 * 60_000;
+export interface BatchCooldownOptions {
+  every: number;
+  durationMs: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+function formatCooldownRemaining(ms: number) {
+  const totalSeconds = Math.max(1, Math.ceil(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+}
 
 type Analyze = (job: Job, config: Config) => Promise<Partial<Job>>;
 type Coverage = NonNullable<ScreenReport['coverage']>;
@@ -37,10 +53,62 @@ export class AutoApply {
   progress = { phase: 'idle', scanned: 0, skipped: 0, greeted: 0, message: '尚未启动一键投递' };
   constructor(readonly store: Store, readonly adapter: Adapter, readonly runner: Runner, readonly settings: () => Config,
     readonly exclusive: <T>(fn: () => Promise<T>) => Promise<T>,
-    private readonly paceRead?: PaceOperation) { this.report = store.screenReport(); }
+    private readonly paceRead?: PaceOperation,
+    private readonly batchCooldown: BatchCooldownOptions = { every: BATCH_PAUSE_EVERY, durationMs: BATCH_PAUSE_MS }) { this.report = store.screenReport(); }
   status() {
     if (!this.running && this.progress.phase === 'monitoring' && !this.runner.monitoring) { this.progress.phase = 'paused'; this.progress.message = '回复监听已停止，请查看操作记录后重新开启'; }
-    return { running: this.running, ...this.progress, report: this.report };
+    const report = this.report ? (() => {
+      const candidateSet = new Set(this.candidateIds());
+      return { ...this.report, excluded: this.report.excluded.filter(entry => !candidateSet.has(entry.jobId)) };
+    })() : null;
+    return { running: this.running, ...this.progress, report, restriction: report?.restriction ?? null };
+  }
+  clearRestriction() {
+    if (this.report?.restriction) {
+      const { restriction: _removed, ...rest } = this.report;
+      this.report = rest;
+      this.store.saveScreenReport(this.report);
+    }
+  }
+  syncReportFilters(config = this.settings()) {
+    if (!this.report || this.running) return;
+    const jobs = this.store.jobs();
+    const jobsById = new Map(jobs.map(job => [job.id, job]));
+    const submitted = this.store.submittedIds(jobs);
+    const candidateSet = new Set(this.candidateIds());
+    const reviewed = new Set(this.report.reviewedJobIds ?? []);
+    const excluded: ScreenReport['excluded'] = [];
+    const seen = new Set<string>();
+    const runtimeRules = new Set(['已打招呼', '已在队列或已处理', '岗位信息不完整', '重复联系人']);
+    for (const entry of this.report.excluded) {
+      if (candidateSet.has(entry.jobId) || seen.has(entry.jobId)) continue;
+      const job = jobsById.get(entry.jobId);
+      if (!job) continue;
+      if (!reviewed.has(entry.jobId) || entry.issues.some(issue => runtimeRules.has(issue.rule))) {
+        excluded.push(entry);
+        seen.add(entry.jobId);
+        continue;
+      }
+      if (!submitted.has(job.id) && ['draft', 'filtered'].includes(job.state)) {
+        const issues = filterDecisions(job, config).filter(issue => job.description || issue.rule !== '未命中目标关键词');
+        if (issues.length) {
+          excluded.push({ jobId: job.id, issues });
+          seen.add(job.id);
+        }
+      }
+    }
+    for (const jobId of reviewed) {
+      if (candidateSet.has(jobId) || submitted.has(jobId) || seen.has(jobId)) continue;
+      const job = jobsById.get(jobId);
+      if (!job || !['draft', 'filtered'].includes(job.state)) continue;
+      const issues = filterDecisions(job, config).filter(issue => job.description || issue.rule !== '未命中目标关键词');
+      if (issues.length) {
+        excluded.push({ jobId: job.id, issues });
+        seen.add(job.id);
+      }
+    }
+    this.report = { ...this.report, excluded };
+    this.store.saveScreenReport(this.report);
   }
   candidateIds() {
     const reviewed = this.report?.reviewedJobIds;
@@ -75,6 +143,23 @@ export class AutoApply {
     this.store.event(null, 'auto_started', `搜索筛选：${limitLabel}`);
     this.done = this.run(config, coverage, analyze); return this.done;
   }
+  private async pauseForCooldown(processed: number) {
+    const { durationMs, sleep = (ms: number) => sleepMs(ms) } = this.batchCooldown;
+    const minutes = Math.max(1, Math.round(durationMs / 60_000));
+    this.store.event(null, 'auto_cooldown', `已连续处理 ${processed} 个岗位，暂停 ${minutes} 分钟以降低访问频率`);
+    let remaining = durationMs;
+    const deadline = Date.now() + durationMs;
+    const useClock = !this.batchCooldown.sleep;
+    while (remaining > 0) {
+      this.checkpoint();
+      this.progress.phase = 'cooling';
+      this.progress.message = `已处理 ${processed} 个岗位，冷却暂停中（剩余 ${formatCooldownRemaining(remaining)}）`;
+      const step = Math.min(remaining, 250);
+      await sleep(step);
+      remaining = useClock ? deadline - Date.now() : remaining - step;
+    }
+    this.checkpoint();
+  }
   private async *readJobs(config: Config, coverage: Coverage, autoContact: boolean) {
     const savedJobs = this.store.jobs();
     const jobsByUrl = new Map(savedJobs.map(job => [job.url, job]));
@@ -101,6 +186,7 @@ export class AutoApply {
       const moves = district === undefined ? undefined : findPlacement(candidate, coverage.filter(quota => quota.district === district), assigned);
       return { district, moves };
     };
+    let processed = 0;
     for (const candidate of matches.values()) {
       this.checkpoint();
       if (coverage.every(quota => quota.scanned >= quota.limit)) break;
@@ -114,6 +200,9 @@ export class AutoApply {
         this.recordExclusion(job.id, [{ rule: '已在队列或已处理', detail: '岗位已有处理记录，本次跳过' }]);
         continue;
       }
+      if (processed > 0 && this.batchCooldown.every > 0 && this.batchCooldown.durationMs > 0 && processed % this.batchCooldown.every === 0) {
+        await this.pauseForCooldown(processed);
+      }
       this.progress.phase = 'reading'; this.progress.message = `核对岗位：${job?.title || candidate.title || url}`;
       await this.paceRead?.(this.checkpoint);
       let placement: ReturnType<typeof positions> | undefined;
@@ -121,6 +210,7 @@ export class AutoApply {
         placement = positions(candidate, address);
         return !!placement.moves;
       }));
+      processed++;
       this.checkpoint();
       const { district, moves } = placement ?? positions(candidate, { location: details.location || '', workAddress: details.workAddress });
       if (district !== undefined && !moves) continue;
@@ -183,6 +273,7 @@ export class AutoApply {
       this.runner.monitor();
     } catch (error) {
       if (analyze) this.runner.pause();
+      if (error instanceof PlatformRestrictionError && this.report) this.report.restriction = error.restriction;
       this.progress.phase = this.stopped || error instanceof PausedError ? 'paused' : 'error';
       this.progress.message = (error as Error).message;
       this.store.event(null, 'auto_stopped', this.progress.message);

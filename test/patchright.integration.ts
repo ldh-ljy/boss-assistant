@@ -258,6 +258,56 @@ test('JD screening ignores restriction words in content and stops for a visible 
   } finally { auto.stop(); await auto.done; await manager.close(); store.close(); removeTestDir(dir); }
 });
 
+test('Patchright classifies 403 access restriction pages and navigation redirects with recovery time', { timeout: 30000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-403-browser-'));
+  const manager = new PatchrightManager(dir), store = new Store(':memory:');
+  store.saveConfig({ keywords: ['Python'], autoScanLimit: 5, jdExcludes: [] });
+  const config = () => store.config();
+  const adapter = new PatchrightAdapter(manager, config);
+  const runner = new Runner(store, adapter, config, fn => fn());
+  const auto = new AutoApply(store, adapter, runner, config, fn => fn());
+  const restrictedCard = `<main><div class="card"><div class="title">访问受限</div><p>抱歉，您暂时无法访问此页面</p>
+    <p>您的账户存在异常行为，已暂时被限制访问！</p><p>将于 2026-12-11 13:35 恢复正常</p></div></main>`;
+  try {
+    await manager.launch(true);
+    await manager.context!.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== 'https://www.zhipin.com') { await route.abort(); return; }
+      if (url.pathname === '/web/geek/jobs') {
+        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: ['ok', 'redirect403'].map(k => `<li class="job-card-box"><a href="https://www.zhipin.com/job_detail/${k}.html">Python</a></li>`).join('') });
+        return;
+      }
+      if (url.pathname === '/job_detail/ok.html') {
+        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<div class="job-banner"><h1>Python 风控</h1><span class="salary">20-25K</span></div>
+          <div class="company-name">示例公司</div><div class="boss-info"><span class="name">招聘者</span></div>
+          <div class="job-sec-text">负责排查 403 访问受限与将于 2026-12-11 13:35 恢复正常的限流规则</div>` });
+        return;
+      }
+      if (url.pathname === '/job_detail/redirect403.html') {
+        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<script>setTimeout(() => location.replace('/web/common/403.html'), 20)</script>` });
+        return;
+      }
+      if (url.pathname === '/web/common/403.html') {
+        await route.fulfill({ status: 403, contentType: 'text/html; charset=utf-8', body: restrictedCard });
+        return;
+      }
+      if (url.pathname === '/job_detail/direct403.html') {
+        await route.fulfill({ status: 403, contentType: 'text/html; charset=utf-8', body: restrictedCard });
+        return;
+      }
+      await route.fulfill({ status: 404, body: 'not found' });
+    });
+    await auto.screen();
+    assert.equal(auto.status().scanned, 1, 'JD containing 403 words is not falsely rejected');
+    assert.equal(auto.status().phase, 'error');
+    assert.match(auto.status().message, /BOSS 403 访问受限.*将于 2026-12-11 13:35 恢复正常/);
+    assert.doesNotMatch(auto.status().message, /Execution context/);
+    assert.deepEqual(auto.status().restriction, { reason: '访问受限', source: '错误页', status: 403, recoveryAt: '2026-12-11 13:35' });
+    assert.deepEqual(manager.status().restriction, { reason: '访问受限', source: '错误页', status: 403, recoveryAt: '2026-12-11 13:35' });
+    await assert.rejects(adapter.inspect('https://www.zhipin.com/job_detail/direct403.html'), /BOSS 403 访问受限.*2026-12-11 13:35/);
+  } finally { auto.stop(); await auto.done; await manager.close(); store.close(); removeTestDir(dir); }
+});
+
 test('one-click Patchright searches and reads full JD before filtering and greeting', { timeout: 60000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'boss-auto-browser-'));
   const manager = new PatchrightManager(dir), store = new Store(':memory:');

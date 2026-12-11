@@ -1,5 +1,5 @@
 import express from 'express';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,9 @@ import { recruitingAgentEndpoint } from './recruiting-email.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 class BusyError extends Error {}
+class ConflictError extends Error { readonly code = 'settings_conflict'; }
+const configVersion = (config: Config) => createHash('sha256').update(JSON.stringify(config)).digest('hex').slice(0, 16);
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 export function createApp(dataDir = resolve(root, 'data')) {
   const runtime = new Runtime(dataDir);
   const realAi = new AiService(), demoAi = new AiService();
@@ -76,9 +79,10 @@ export function createApp(dataDir = resolve(root, 'data')) {
   const snapshot = () => {
     const jobs = runtime.store.jobs(), candidateIds = runtime.auto.candidateIds();
     const visible = new Set(candidateIds);
+    const config = runtime.settingsStore.config();
     return {
       mode: runtime.mode, account: runtime.account, transport: runtime.transport, extension: runtime.bridge.status(),
-      extensionFolder: join(root, 'extension'), switching: runtime.switching, config: runtime.settingsStore.config(),
+      extensionFolder: join(root, 'extension'), switching: runtime.switching, config, configVersion: configVersion(config),
       hasKey: !!ai().key, browser: runtime.browserStatus(), runner: runtime.runner.status(), auto: runtime.auto.status(),
       jobs, candidateIds, submittedIds: [...runtime.store.submittedIds(jobs)], events: runtime.store.events(),
       recruitingEmail: runtime.mode === 'real' ? runtime.recruitingEmail.status(jobs.filter(job => visible.has(job.id))) : null,
@@ -96,6 +100,7 @@ export function createApp(dataDir = resolve(root, 'data')) {
       if (!concurrent) mutating = true;
       try { if (runtime.switching && path !== '/pause') throw new BusyError('正在切换浏览器，请稍候'); res.json(await action(req.body ?? {})); }
       catch (error) {
+        if (error instanceof ConflictError) { res.status(409).json({ code: error.code, error: error.message }); return; }
         const message = error instanceof z.ZodError ? error.issues.map(i => /[\u4e00-\u9fff]/.test(i.message) ? i.message : `${i.path.join('.')}: ${i.message}`).join('；') : (error as Error).message;
         res.status(error instanceof BusyError && path === '/settings' ? 409 : 400).json({ error: message });
       } finally { if (!concurrent) mutating = false; }
@@ -119,8 +124,38 @@ export function createApp(dataDir = resolve(root, 'data')) {
     if (body.account !== undefined && body.account !== runtime.account) throw new Error('账号已切换，请切回原账号后再保存设置');
     idle();
     const current = runtime.settingsStore.config();
+    const currentVersion = configVersion(current);
     const input = z.object({}).passthrough().parse(body.config);
-    const config = configSchema.parse({ recruitingEmailAgentUrl: current.recruitingEmailAgentUrl, recruitingEmailProvider: current.recruitingEmailProvider, ...input });
+    const submitted = configSchema.parse({ recruitingEmailAgentUrl: current.recruitingEmailAgentUrl, recruitingEmailProvider: current.recruitingEmailProvider, ...input });
+    let config = submitted;
+    if (typeof body.baseVersion === 'string' && body.baseVersion !== currentVersion) {
+      if (!body.baseConfig || typeof body.baseConfig !== 'object') throw new ConflictError('其他标签页已修改设置，请刷新后再保存');
+      const base = configSchema.parse(body.baseConfig);
+      if (configVersion(base) !== body.baseVersion) throw new ConflictError('其他标签页已修改设置，请刷新后再保存');
+      const merged: Record<string, unknown> = { ...current };
+      for (const key of Object.keys(current) as Array<keyof Config>) {
+        if (key === 'ai') {
+          const nextAi = { ...current.ai };
+          for (const aiKey of ['enabled', 'baseUrl', 'model'] as const) {
+            const changedHere = !sameJson(submitted.ai[aiKey], base.ai[aiKey]);
+            const changedThere = !sameJson(current.ai[aiKey], base.ai[aiKey]);
+            if (changedHere && changedThere && !sameJson(submitted.ai[aiKey], current.ai[aiKey])) {
+              throw new ConflictError('其他标签页已修改同一设置项，已阻止覆盖，请刷新后核对');
+            }
+            if (changedHere) nextAi[aiKey] = submitted.ai[aiKey] as never;
+          }
+          merged.ai = nextAi;
+          continue;
+        }
+        const changedHere = !sameJson(submitted[key], base[key]);
+        const changedThere = !sameJson(current[key], base[key]);
+        if (changedHere && changedThere && !sameJson(submitted[key], current[key])) {
+          throw new ConflictError('其他标签页已修改同一设置项，已阻止覆盖，请刷新后核对');
+        }
+        if (changedHere) merged[key] = submitted[key];
+      }
+      config = configSchema.parse(merged);
+    }
     searchCityCodes(config.cities);
     if (config.ai.baseUrl) aiBaseUrl(config.ai.baseUrl);
     if (config.ai.enabled && (!config.ai.baseUrl.trim() || !config.ai.model.trim())) {
@@ -145,15 +180,16 @@ export function createApp(dataDir = resolve(root, 'data')) {
       else if (current.recruitingEmailAgentUrl && agentUrl !== current.recruitingEmailAgentUrl) runtime.recruitingEmail.token = '';
       if (body.clearRecruitingAgentToken === true) runtime.recruitingEmail.token = '';
     }
-    return { config, hasKey: !!ai().key, hasRecruitingAgentToken: runtime.mode === 'real' && !!runtime.recruitingEmail.token };
+    return { config, configVersion: configVersion(config), hasKey: !!ai().key, hasRecruitingAgentToken: runtime.mode === 'real' && !!runtime.recruitingEmail.token };
   });
   function restoreJobsMatchingFilters(config: Config) {
     for (const job of runtime.store.jobs()) {
-      const hadAddressOrSalaryIssue = job.gaps.some(reason => /^(工作地址未匹配 |岗位标注薪资|岗位未标注明确的月薪区间|薪资格式无法核实)/.test(reason));
-      if (job.state === 'filtered' && hadAddressOrSalaryIssue && !filterIssues(job, config).length) {
+      const hasDetails = job.title.trim() && job.company.trim() && job.recruiter.trim() && job.description.trim();
+      if (job.state === 'filtered' && hasDetails && !filterIssues(job, config).length) {
         runtime.store.update(job.id, { state: 'draft', gaps: [], note: '符合更新后的筛选条件，待选择' });
       }
     }
+    runtime.auto.syncReportFilters(config);
   }
   function saveSearchFilters(patch: Partial<Pick<Config, 'districts' | 'minSalaryK' | 'maxSalaryK'>>) {
     idle();
@@ -241,7 +277,7 @@ export function createApp(dataDir = resolve(root, 'data')) {
     return runtime.store.update(job.id, { chatUrl, note: '已核实并绑定当前会话' });
   });
   post('/queue', body => { idle(); runtime.runner.queue(z.array(z.string()).parse(body.ids)); return snapshot(); });
-  post('/jobs/reset', body => { idle(); runtime.store.resetDraft(z.string().parse(body.id)); return snapshot(); });
+  post('/jobs/reset', body => { idle(); runtime.store.resetDraft(z.string().parse(body.id)); runtime.auto.syncReportFilters(runtime.settingsStore.config()); return snapshot(); });
   post('/start', () => {
     idle(); if (!runtime.ready()) throw new Error('浏览器未连接，请先打开登录窗口或绑定扩展，或打开自动化浏览器');
     if (!runtime.store.jobs().some(j => j.state === 'queued')) throw new Error('队列为空，请先选择草稿岗位加入队列');

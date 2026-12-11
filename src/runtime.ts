@@ -150,11 +150,17 @@ export class Runtime {
         // Match get_jobs: start at the ordinary jobs page, login only when needed.
         await this.patchright.navigate('https://www.zhipin.com/web/geek/jobs');
         await this.patchright.waitForContent();
-        if (!headless) await this.patchright.openLogin();
+        const restriction = await this.patchright.detectRestriction(this.config().selectors);
+        if (!restriction) {
+          this.auto.clearRestriction();
+          if (!headless) await this.patchright.openLogin();
+        }
       } else {
         await this.manager.launch(headless, this.config().browserPath, this.config().browserCompatibility);
         await this.manager.navigate(headless ? 'https://www.zhipin.com/web/geek/job' : 'https://www.zhipin.com/web/user/?intent=0');
         await this.manager.waitForContent();
+        const restriction = await this.manager.detectRestriction(this.config().selectors);
+        if (!restriction) this.auto.clearRestriction();
       }
     });
   }

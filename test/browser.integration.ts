@@ -595,3 +595,155 @@ test('compatible browser mode runs through debugger statements and reports a top
     assert.ok(manager.diagnostics.some(event => event.kind === 'navigation' && event.detail === 'about:blank'));
   } finally { await manager.close(); removeTestDir(dir); }
 });
+
+test('workbench handles 403 notice, multi-tab settings, district search, report dedupe, reply draft, focus and 200-email cap', { timeout: 60000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'boss-ux-fixes-'));
+  const { app, runtime, token } = createApp(dir);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const browser = await puppeteer.launch({ executablePath: findBrowser(), headless: true });
+  try {
+    // 1. 403 access restriction & recovery time banner + >200 email lookup frontend intercept
+    for (let i = 1; i <= 205; i++) {
+      runtime.real.add({
+        url: `https://www.zhipin.com/job_detail/bulk-${i}.html`,
+        title: `Python 工程师 ${i}`, company: `公司 ${i}`, recruiter: `招聘者 ${i}`,
+        salary: '20-25K', location: '杭州·余杭区', description: 'Python 长期岗位',
+      });
+    }
+    runtime.real.saveScreenReport({
+      startedAt: new Date().toISOString(),
+      reviewedJobIds: runtime.real.jobs().map(j => j.id),
+      excluded: [],
+      restriction: { reason: '访问受限', source: '错误页', status: 403, recoveryAt: '2026-12-11 13:35' },
+    });
+    // Reload AutoApply so it picks up the saved restriction report as on startup.
+    await runtime.switchAccount('secondary');
+    await runtime.switchAccount('primary');
+
+    const page1 = await browser.newPage();
+    page1.setDefaultTimeout(15000);
+    let emailRequests = 0;
+    page1.on('request', req => { if (req.url().endsWith('/api/jobs/recruiting-email')) emailRequests++; });
+    await page1.goto(url, { waitUntil: 'networkidle0' });
+    await page1.waitForSelector('[data-action="lookup-recruiting-email"]');
+    assert.equal(await page1.$eval('#mode-notice', el => (el as HTMLElement).hidden), false);
+    assert.match(await page1.$eval('#mode-notice', el => el.textContent || ''), /BOSS 403 访问受限.*2026-12-11 13:35/);
+    assert.match(await page1.$eval('#connection-status', el => el.textContent || ''), /访问受限/);
+    assert.equal(await page1.$eval('[data-action="lookup-recruiting-email"]', btn => (btn as HTMLButtonElement).disabled), true);
+    assert.match(await page1.$eval('.email-lookup-status', el => el.textContent || ''), /一次最多查询 200 个/);
+    assert.equal(emailRequests, 0);
+    // Selecting 1 job re-enables email lookup for that 1 job.
+    await page1.click('.job-row input[type="checkbox"]');
+    assert.equal(await page1.$eval('[data-action="lookup-recruiting-email"]', btn => (btn as HTMLButtonElement).disabled), false);
+
+    // 2. Multi-tab settings: disjoint edits merge instead of overwriting; same-field stale write gets 409 conflict
+    const page2 = await browser.newPage();
+    page2.setDefaultTimeout(15000);
+    await page2.goto(url, { waitUntil: 'networkidle0' });
+    await page2.click('[data-view="settings"]');
+    await page2.waitForSelector('#batch-limit');
+    await page1.bringToFront();
+    await page1.click('[data-view="settings"]');
+    await page1.waitForSelector('#keywords');
+    await page1.$eval('#keywords', el => { (el as HTMLInputElement).value = 'Rust'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+    await page1.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存', { polling: 100 });
+    // Immediately edit a different field in Tab 2 before Tab 2 polls.
+    await page2.bringToFront();
+    await page2.$eval('#batch-limit', el => { (el as HTMLInputElement).value = '12'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+    await page2.waitForFunction(() => document.querySelector('#settings-status')?.textContent === '设置已自动保存', { polling: 100 });
+    assert.deepEqual(runtime.settingsStore.config().keywords, ['Rust'], 'Tab 2 must not overwrite Tab 1 keywords');
+    assert.equal(runtime.settingsStore.config().batchLimit, 12, 'Tab 2 batchLimit is saved');
+    assert.equal(await page2.$eval('#keywords', el => (el as HTMLInputElement).value), 'Rust', 'Tab 2 syncs Tab 1 change');
+    const staleVersion = (await (await fetch(`${url}/api/state`, { headers: { 'X-Session-Token': token } })).json() as { configVersion: string; config: unknown });
+    runtime.settingsStore.saveConfig({ ...runtime.settingsStore.config(), keywords: ['Go'] });
+    const conflict = await fetch(`${url}/api/settings`, {
+      method: 'POST',
+      headers: { 'X-Session-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'real', account: 'primary', baseVersion: staleVersion.configVersion, baseConfig: staleVersion.config, config: { ...(staleVersion.config as object), keywords: ['Java'] } }),
+    });
+    assert.equal(conflict.status, 409);
+    assert.deepEqual(runtime.settingsStore.config().keywords, ['Go']);
+    await page2.close();
+    await page1.bringToFront();
+
+    // 3. Demo mode: district direct search, no duplicate in candidate & report, AI reply draft survives polling, focus survives refresh
+    await page1.click('[data-view="board"]');
+    await page1.click('[data-action="demo"]');
+    await page1.waitForFunction(() => document.querySelector('#mode-notice')?.textContent?.includes('本地演示：'), { timeout: 20000 });
+    await page1.waitForSelector('#districts');
+    const demoHtml = runtime.site!.html.bind(runtime.site);
+    const districtByPage: Record<string, string> = {
+      '/job_detail/demo-python.html': '杭州·余杭区',
+      '/job_detail/demo-tools.html': '杭州·西湖区',
+      '/job_detail/demo-data.html': '杭州·滨江区',
+    };
+    runtime.site!.html = pageUrl => demoHtml(pageUrl).replace('上海·徐汇区', districtByPage[pageUrl.pathname] || '上海·徐汇区');
+    // Type district and directly click 搜索并筛选 without clicking 应用.
+    await page1.type('#districts', '上城区');
+    await page1.click('#page-title'); // blur input so polling runs while not editing
+    await new Promise(resolve => setTimeout(resolve, 2300));
+    assert.equal(await page1.$eval('#districts', el => (el as HTMLInputElement).value), '上城区', 'polling keeps unapplied district draft');
+    await page1.click('[data-action="screen"]');
+    await page1.waitForFunction(() => document.querySelector('.candidate-summary')?.textContent?.includes('筛选完成 · 共 0 个岗位'));
+    assert.deepEqual(runtime.store.config().districts, ['上城区']);
+    assert.equal(await page1.$$eval('[data-report-rule="区县不匹配"] li', rows => rows.length), 3);
+
+    // Relax districts to 余杭区，西湖区: 2 jobs move to candidates and MUST leave #screen-report (0 overlap).
+    await page1.$eval('#districts', el => { (el as HTMLInputElement).value = '余杭区，西湖区'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+    await page1.click('#search-filters-form button');
+    await page1.waitForFunction(() => document.querySelectorAll('.job-row').length === 2);
+    assert.equal(await page1.$$eval('#screen-report li', rows => rows.length), 1, 'restored candidates are removed from the exclusion report');
+
+    // Focus preservation during auto-refresh when server state mutates.
+    const firstCheck = await page1.$eval('.job-row input[data-check]', el => (el as HTMLInputElement).dataset.check!);
+    await page1.$eval(`input[data-check="${firstCheck}"]`, el => (el as HTMLElement).focus());
+    runtime.store.event(null, 'screen_test', '触发轮询重绘');
+    await new Promise(resolve => setTimeout(resolve, 2300));
+    assert.equal(await page1.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset?.check), firstCheck, 'polling preserves keyboard focus');
+
+    // AI reply draft survives 2-second auto-refresh polling.
+    const aiMock = createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { content: '您好，到岗时间【待确认】，方便先电话沟通。' } }] }));
+    });
+    aiMock.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => aiMock.once('listening', resolve));
+    const aiUrl = `http://127.0.0.1:${(aiMock.address() as { port: number }).port}/v1`;
+    try {
+      const saveAi = await fetch(`${url}/api/settings`, {
+        method: 'POST',
+        headers: { 'X-Session-Token': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'demo', account: 'primary',
+          config: { ...runtime.settingsStore.config(), ai: { enabled: true, baseUrl: aiUrl, model: 'mock-model' } },
+          apiKey: 'mock-key',
+        }),
+      });
+      assert.equal(saveAi.status, 200);
+      const job = runtime.store.get(firstCheck);
+      runtime.store.update(job.id, { state: 'reply_review', contactConfirmed: true, lastIncoming: 'fp-1', lastMessage: '请问什么时候可以到岗？' });
+      await page1.click('[data-view="submitted"]');
+      await page1.waitForSelector(`[data-select="${job.id}"]`);
+      await page1.click(`[data-select="${job.id}"]`);
+      await page1.waitForSelector('[data-action="reply-draft"]');
+      await page1.click('[data-action="reply-draft"]');
+      await page1.waitForFunction(() => (document.querySelector('#reply-draft')?.textContent?.trim().length || 0) > 0);
+      const suggestion = await page1.$eval('#reply-draft', el => el.textContent || '');
+      assert.match(suggestion, /到岗时间【待确认】/);
+      runtime.store.event(null, 'screen_test', '回复页轮询重绘');
+      await new Promise(resolve => setTimeout(resolve, 2300));
+      assert.equal(await page1.$eval('#reply-draft', el => el.textContent || ''), suggestion, 'reply draft survives polling re-render');
+    } finally {
+      aiMock.closeAllConnections?.();
+      await new Promise<void>(resolve => aiMock.close(() => resolve()));
+    }
+  } finally {
+    await browser.close();
+    await runtime.close();
+    server.closeAllConnections?.();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    removeTestDir(dir);
+  }
+});

@@ -6,10 +6,10 @@ import { filterIssues } from './filters.js';
 import type { Page, ElementHandle } from 'patchright-core';
 import { createHash } from 'node:crypto';
 import { PatchrightManager } from './patchright.js';
-import { bossPageUrl, jobUrl, ReviewError, UncertainError, type Adapter, type Config, type Job, type Selectors, type Incoming } from './types.js';
+import { bossPageUrl, jobUrl, PlatformRestrictionError, ReviewError, UncertainError, type Adapter, type Config, type Job, type PlatformRestriction, type Selectors, type Incoming } from './types.js';
 
 const compact = (s: string) => s.replace(/\s+/g, '').trim();
-const navigationInterrupted = /Execution context was destroyed|Cannot find context|Cannot find execution context|net::ERR_ABORTED/;
+const navigationInterrupted = /Execution context was destroyed|Cannot find context|Cannot find execution context|net::ERR_ABORTED|frame was detached/i;
 async function countVisible(page: Page, selector: string): Promise<number> {
   return page.$$eval(selector, elements => elements.filter(e => {
     const style = getComputedStyle(e);
@@ -53,13 +53,52 @@ async function waitUntil<T>(fn: () => Promise<T | false>, timeout = 8000): Promi
 }
 export class PatchrightAdapter implements Adapter {
   constructor(readonly manager: PatchrightManager, readonly settings: () => Config, private readonly paceRead?: PaceOperation) {}
+  private async waitForPageNotice(page: Page, selectors: Selectors) {
+    await page.waitForFunction(
+      challenge => (document.body?.innerText.trim().length || 0) > 0 || !!document.querySelector(challenge),
+      selectors.challenge,
+      { timeout: 2500 },
+    ).catch(() => {});
+  }
   private async guard(page: Page, selectors: Selectors) {
     const { pathname } = new URL(bossPageUrl(page.url()));
     if (pathname === '/web/passport/zp/verify.html') throw new ReviewError('BOSS 要求安全验证，请在浏览器窗口完成验证后重试');
     if (pathname.startsWith('/web/user/')) throw new ReviewError('登录已失效，请切换到可见浏览器重新登录');
-    const state = await page.evaluate(readPlatformPageState, selectors);
+    const httpStatus = this.manager.pageStatus(page);
+    const url403 = !pathname.startsWith('/job_detail/') && /(?:^|[/_-])403(?:[._/-]|$)/i.test(pathname);
+    let state = await page.evaluate(readPlatformPageState, selectors);
+    if (!state && (httpStatus === 403 || url403)) {
+      await this.waitForPageNotice(page, selectors);
+      state = await page.evaluate(readPlatformPageState, selectors);
+    }
     if (state?.kind === 'challenge') throw new ReviewError('BOSS 要求安全验证，请在浏览器窗口完成验证后重试');
-    if (state?.kind === 'restriction') throw new ReviewError(`BOSS ${state.source}提示「${state.reason}」，任务已停止`);
+    if (state?.kind === 'restriction') {
+      const is403 = httpStatus === 403 || url403 || ('status' in state && state.status === 403);
+      const restriction: PlatformRestriction = {
+        reason: state.reason,
+        source: state.source,
+        ...(is403 ? { status: 403 } : {}),
+        ...('recoveryAt' in state && state.recoveryAt ? { recoveryAt: state.recoveryAt } : {}),
+      };
+      this.manager.setRestriction(restriction);
+      throw new PlatformRestrictionError(restriction);
+    }
+    if (httpStatus === 403 || url403) {
+      const restriction: PlatformRestriction = { reason: '访问受限', source: '错误页', status: 403 };
+      this.manager.setRestriction(restriction);
+      throw new PlatformRestrictionError(restriction);
+    }
+    this.manager.setRestriction(null);
+  }
+  private async recoverNavigation(error: unknown, s: Selectors, fallbackMessage: string): Promise<never> {
+    const page = this.manager.page;
+    if (page && !page.isClosed() && navigationInterrupted.test((error as Error).message)) {
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+      await this.waitForPageNotice(page, s);
+      await this.guard(page, s);
+      throw new ReviewError(fallbackMessage);
+    }
+    throw error;
   }
   private async waitForJobTitle(page: Page, s: Selectors) {
     try { await page.waitForSelector(s.jobTitle, { timeout: 8000 }); }
@@ -76,19 +115,18 @@ export class PatchrightAdapter implements Adapter {
       const page = url ? await this.manager.navigate(bossPageUrl(url)) : await this.manager.current();
       return await this.readJobDetails(page, s, readDescription, !!url);
     } catch (error) {
-      const page = this.manager.page;
-      if (page && !page.isClosed() && navigationInterrupted.test((error as Error).message)) {
-        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-        await this.guard(page, s);
-      }
-      throw error;
+      return await this.recoverNavigation(error, s, 'BOSS 页面发生意外跳转，岗位详情读取中断，请查看 BOSS 窗口');
     }
   }
   private async readJobDetails(page: Page, s: Selectors, readDescription: ((address: Pick<Job, 'location' | 'workAddress'>) => boolean) | undefined, expectDetail: boolean) {
     await this.guard(page, s);
     // Wait for the actual content, not networkidle or a fixed multi-second delay.
     const isDetail = /\/job_detail\//.test(new URL(page.url()).pathname);
-    if (expectDetail && !isDetail) throw new ReviewError('岗位详情加载失败，页面跳转到了其他位置，请查看 BOSS 窗口');
+    if (expectDetail && !isDetail) {
+      await this.waitForPageNotice(page, s);
+      await this.guard(page, s);
+      throw new ReviewError('岗位详情加载失败，页面跳转到了其他位置，请查看 BOSS 窗口');
+    }
     if (isDetail) await this.waitForJobTitle(page, s);
     const address = { location: await text(page, s.location), workAddress: (await texts(page, s.workAddress))[0] || '' };
     const details = {
@@ -107,21 +145,28 @@ export class PatchrightAdapter implements Adapter {
     };
   }
   async collect(url: string) {
-    const page = await this.manager.navigate(bossPageUrl(url)); const s = this.settings().selectors;
-    await this.guard(page, s);
-    await page.waitForSelector(s.jobCard, { timeout: 8000 });
-    const links = await page.$$eval(s.jobCard, (cards, linkSelector) => cards.flatMap(card => {
-      const a = card.querySelector<HTMLAnchorElement>(linkSelector);
-      return a?.href ? [{ url: a.href, title: a.textContent?.trim() ?? '' }] : [];
-    }), s.jobLink);
-    return links.flatMap(value => { try { return [{ ...value, url: jobUrl(value.url) }]; } catch { return []; } });
+    const s = this.settings().selectors;
+    try {
+      const page = await this.manager.navigate(bossPageUrl(url));
+      await this.guard(page, s);
+      await page.waitForSelector(s.jobCard, { timeout: 8000 });
+      const links = await page.$$eval(s.jobCard, (cards, linkSelector) => cards.flatMap(card => {
+        const a = card.querySelector<HTMLAnchorElement>(linkSelector);
+        return a?.href ? [{ url: a.href, title: a.textContent?.trim() ?? '' }] : [];
+      }), s.jobLink);
+      return links.flatMap(value => { try { return [{ ...value, url: jobUrl(value.url) }]; } catch { return []; } });
+    } catch (error) {
+      return await this.recoverNavigation(error, s, 'BOSS 页面发生意外跳转，岗位列表读取中断，请查看 BOSS 窗口');
+    }
   }
   async discover(config: Config, checkpoint: () => void, candidateLimit = config.autoScanLimit) {
     const found = new Map<string, { url: string; title: string }>();
+    const s = config.selectors;
+    try {
     for (const url of searchUrls(config)) {
       checkpoint();
       await this.paceRead?.(checkpoint);
-      const page = await this.manager.navigate(url), s = config.selectors;
+      const page = await this.manager.navigate(url);
       await this.guard(page, s);
       try { await page.waitForSelector(s.jobCard, { timeout: 10000 }); }
       catch (error) {
@@ -181,6 +226,9 @@ export class PatchrightAdapter implements Adapter {
       if (found.size >= candidateLimit) break;
     }
     checkpoint(); return [...found.values()].slice(0, candidateLimit);
+    } catch (error) {
+      return await this.recoverNavigation(error, s, 'BOSS 页面发生意外跳转，搜索中断，请查看 BOSS 窗口');
+    }
   }
   private async verifyJobIdentity(page: Page, job: Job, s: Selectors) {
     await this.guard(page, s);

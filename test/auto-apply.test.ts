@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/store.js';
 import { Runner } from '../src/runner.js';
-import { AutoApply } from '../src/auto-apply.js';
+import { AutoApply, BATCH_PAUSE_EVERY, BATCH_PAUSE_MS } from '../src/auto-apply.js';
 import { activityIssue, filterIssues } from '../src/filters.js';
 import { searchUrls } from '../src/search.js';
 import { configSchema, UncertainError, type Adapter, type Job } from '../src/types.js';
@@ -202,4 +202,71 @@ test('automatic progress does not claim listening after the listener stops', asy
     assert.equal(f.auto.status().phase, 'paused');
     assert.match(f.auto.status().message, /监听已停止/);
   } finally { f.close(); }
+});
+
+test('screening pauses 5 minutes after every 100 processed jobs and stops immediately when paused during cooldown', async () => {
+  const store = new Store(':memory:');
+  store.saveConfig({ keywords: ['Python'], autoScanLimit: 250, jdExcludes: [] });
+  const inspected: string[] = [];
+  const adapter: Adapter = {
+    async discover() { return Array.from({ length: 205 }, (_, i) => ({ url: `https://www.zhipin.com/job_detail/job-${i + 1}.html` })); },
+    async inspect(url) {
+      inspected.push(url!);
+      return { title: 'Python 工程师', company: `公司-${inspected.length}`, recruiter: '王女士', salary: '20-25K', description: 'Python 长期岗位' };
+    },
+    async collect() { return []; }, async messages() { return []; },
+    async sendResume() { throw new Error('unexpected'); },
+    async greet() { throw new Error('unexpected'); },
+  };
+  const runner = new Runner(store, adapter, () => store.config(), fn => fn());
+  const phases: string[] = [];
+  let sleptMs = 0;
+  let cooldownPauses = 0;
+  let lastInspectedAtSleep = -1;
+  const auto = new AutoApply(store, adapter, runner, () => store.config(), fn => fn(), undefined, {
+    every: BATCH_PAUSE_EVERY,
+    durationMs: BATCH_PAUSE_MS,
+    async sleep(ms) {
+      if (lastInspectedAtSleep !== inspected.length) {
+        cooldownPauses++;
+        lastInspectedAtSleep = inspected.length;
+        phases.push(auto.status().phase);
+      }
+      sleptMs += ms;
+    },
+  });
+  try {
+    assert.equal(BATCH_PAUSE_EVERY, 100);
+    assert.equal(BATCH_PAUSE_MS, 5 * 60_000);
+    await auto.screen();
+    assert.equal(inspected.length, 205);
+    assert.equal(cooldownPauses, 2, 'pauses after job 100 and job 200, not after 205');
+    assert.equal(sleptMs, 2 * BATCH_PAUSE_MS);
+    assert.deepEqual(phases, ['cooling', 'cooling']);
+    assert.equal((store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='auto_cooldown'").get() as { n: number }).n, 2);
+
+    // Stopping during cooldown terminates immediately before inspecting job 101.
+    const store2 = new Store(':memory:');
+    store2.saveConfig({ keywords: ['Python'], autoScanLimit: 150, jdExcludes: [] });
+    let inspected2 = 0;
+    const adapter2: Adapter = {
+      ...adapter,
+      async discover() { return Array.from({ length: 120 }, (_, i) => ({ url: `https://www.zhipin.com/job_detail/p-${i + 1}.html` })); },
+      async inspect() {
+        inspected2++;
+        return { title: 'Python 工程师', company: `公司-${inspected2}`, recruiter: '李女士', salary: '20-25K', description: 'Python 长期岗位' };
+      },
+    };
+    const runner2 = new Runner(store2, adapter2, () => store2.config(), fn => fn());
+    const auto2 = new AutoApply(store2, adapter2, runner2, () => store2.config(), fn => fn(), undefined, {
+      every: BATCH_PAUSE_EVERY,
+      durationMs: BATCH_PAUSE_MS,
+      async sleep() { auto2.stop(); },
+    });
+    try {
+      await auto2.screen();
+      assert.equal(inspected2, 100);
+      assert.equal(auto2.status().phase, 'paused');
+    } finally { auto2.stop(); store2.close(); }
+  } finally { auto.stop(); store.close(); }
 });

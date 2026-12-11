@@ -2,7 +2,10 @@ const $ = s => document.querySelector(s);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let token = $('meta[name="session-token"]').content;
 let state, view = 'board', selected = '', checked = new Set(), pending = false, toastTimer, reconcileId = '', lastFailureId;
-let settingsTimer, settingsDirty = false, settingsSave, settingsForm;
+let settingsTimer, settingsDirty = false, settingsSave, settingsForm, settingsBaseConfig;
+let districtDraft = null, lastSnapshotJson = '';
+const replyDrafts = new Map();
+const EMAIL_LOOKUP_LIMIT = 200;
 const timelinePreviewSize = 10;
 let timelineExpanded = false;
 const labels = { draft: '待审核', filtered: '已过滤', queued: '待打招呼', greeting: '正在打招呼', waiting_reply: '等待 HR 回复', reply_review: '回复待处理', resume_ready: '待发简历', sending_resume: '正在发送简历', resume_sent: '简历已发送', closed: '已结束', review: '需要核对', uncertain: '结果待核查' };
@@ -11,6 +14,20 @@ function badge(job) { const color = ['uncertain', 'review'].includes(job.state) 
 viewInfo.submitted = ['已打招呼', '已打招呼', '查看岗位的招呼状态和 HR 回复。'];
 function toast(message, error = false) { const box = $('#toast'); box.textContent = message; box.classList.toggle('error', error); box.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => box.hidden = true, error ? 10000 : 4500); }
 function browserNeedsVerification() { return state.browser.url === 'https://www.zhipin.com/web/passport/zp/verify.html'; }
+function activeRestriction() { return state.browser?.restriction || state.auto?.restriction || state.auto?.report?.restriction || null; }
+function formatRestrictionNotice(restriction) {
+  const title = restriction.status === 403 || restriction.reason === '访问受限'
+    ? `BOSS ${restriction.status === 403 ? '403 ' : ''}访问受限`
+    : `BOSS 提示「${restriction.reason}」`;
+  const recovery = restriction.recoveryAt ? `预计恢复时间：${restriction.recoveryAt}` : '请稍后再试';
+  return `${title}（${recovery}）。请勿频繁刷新，等待恢复后再继续操作。`;
+}
+function formatRestrictionSummary(restriction) {
+  const title = restriction.status === 403 || restriction.reason === '访问受限'
+    ? `BOSS ${restriction.status === 403 ? '403 ' : ''}访问受限`
+    : `BOSS 提示「${restriction.reason}」`;
+  return restriction.recoveryAt ? `${title} · 恢复时间 ${restriction.recoveryAt}` : title;
+}
 async function api(path, body, sessionToken = token) {
   const headers = { 'X-Session-Token': sessionToken };
   if (body !== undefined) {
@@ -32,27 +49,57 @@ async function renewSettingsSession(mode, account) {
   if (workspace.mode !== mode || workspace.account !== account) throw new Error('工作区已切换，请切回原账号后再保存设置');
   token = newToken;
 }
-async function refresh(render = true) {
+async function refresh(render = true, fromPoll = false) {
   const previous = state;
   state = await api('/state');
+  const nextSnapshotJson = JSON.stringify(state);
+  const stateChanged = nextSnapshotJson !== lastSnapshotJson;
+  lastSnapshotJson = nextSnapshotJson;
   const workspaceChanged = previous && (state.mode !== previous.mode || state.account !== previous.account);
-  if (workspaceChanged) { checked.clear(); selected = ''; lastFailureId = undefined; }
+  if (workspaceChanged) {
+    checked.clear(); selected = ''; lastFailureId = undefined; districtDraft = null; replyDrafts.clear();
+    if (!settingsDirty && !settingsSave) { settingsForm = undefined; settingsBaseConfig = undefined; }
+  }
   const failure = state.events.find(event => ['blocked', 'uncertain', 'error', 'auto_stopped'].includes(event.kind));
   if (lastFailureId !== undefined && failure && failure.id !== lastFailureId) toast(failure.detail, true);
   lastFailureId = failure?.id || 0;
-  $('#connection-status').textContent = browserNeedsVerification() ? '● BOSS 待验证' : state.browser.warning ? '● 浏览器页面异常' : state.auto?.running ? '● 正在筛选岗位' : state.runner.busy ? '● 正在处理任务' : state.runner.monitoring ? '● 正在检查回复' : '● 本地服务已连接';
+  const restriction = activeRestriction();
+  $('#connection-status').textContent = browserNeedsVerification() ? '● BOSS 待验证'
+    : state.browser?.restriction ? '● BOSS 访问受限'
+    : state.browser.warning ? '● 浏览器页面异常'
+    : state.auto?.phase === 'cooling' ? '● 冷却暂停中'
+    : state.auto?.running ? '● 正在筛选岗位'
+    : state.runner.busy ? '● 正在处理任务'
+    : state.runner.monitoring ? '● 正在检查回复'
+    : restriction ? '● 上次访问受限'
+    : '● 本地服务已连接';
   $('#nav-count').textContent = state.candidateIds.length;
   $('#submitted-count').textContent = state.submittedIds?.length || 0;
   $('#mode-button').textContent = state.mode === 'demo' ? '返回真实工作区' : '体验本地演示';
   const accountButton = $('#account-button');
   accountButton.hidden = state.mode !== 'real';
   accountButton.textContent = state.account === 'secondary' ? '账号 2 · 切换到账号 1' : '账号 1 · 切换到账号 2';
-  $('#mode-notice').classList.toggle('demo', state.mode === 'demo');
-  $('#mode-notice').hidden = state.mode !== 'demo';
-  $('#mode-notice').textContent = state.mode === 'demo' ? '本地演示：使用隔离浏览器和虚构岗位，网络请求已拦截。演示数据在服务重启后清空。' : '';
+  const notice = $('#mode-notice');
+  if (state.mode === 'demo') {
+    notice.classList.add('demo');
+    notice.hidden = false;
+    notice.textContent = '本地演示：使用隔离浏览器和虚构岗位，网络请求已拦截。演示数据在服务重启后清空。';
+  } else if (restriction) {
+    notice.classList.remove('demo');
+    notice.hidden = false;
+    notice.textContent = formatRestrictionNotice(restriction);
+  } else {
+    notice.classList.remove('demo');
+    notice.hidden = true;
+    notice.textContent = '';
+  }
   checked = new Set([...checked].filter(id => state.candidateIds.includes(id)));
-  const editing = document.activeElement?.matches('textarea,input[type=text],input[type=password],input[type=url],select,[contenteditable=true]');
-  if (render && (workspaceChanged || (['board', 'submitted', 'history'].includes(view) && !editing))) renderContent();
+  if (view === 'settings' && settingsForm && !settingsDirty && !settingsSave
+    && (workspaceChanged || settingsForm.dataset.version !== (state.configVersion || ''))) {
+    syncSettingsForm(settingsForm, state);
+  }
+  const editing = document.activeElement?.matches('textarea,input:not([type=checkbox]):not([type=file]),select,[contenteditable=true]');
+  if (render && (workspaceChanged || (['board', 'submitted', 'history'].includes(view) && !editing && (!fromPoll || stateChanged)))) renderContent();
 }
 function activityLabel(job) {
   let activity = (job.recruiterActivity || '').trim();
@@ -61,8 +108,10 @@ function activityLabel(job) {
 }
 function screenReport(report) {
   const jobs = new Map(state.jobs.map(job => [job.id, job]));
+  const candidateSet = new Set(state.candidateIds);
+  const excluded = report.excluded.filter(entry => !candidateSet.has(entry.jobId));
   const columns = new Map();
-  for (const { jobId, issues } of report.excluded) {
+  for (const { jobId, issues } of excluded) {
     const job = jobs.get(jobId);
     if (!job) continue;
     for (const { rule, detail } of issues) {
@@ -82,7 +131,7 @@ function screenReport(report) {
       </ul>
     </section>`).join('');
   return `<section class="panel screen-report" id="screen-report" data-started="${esc(report.startedAt)}">
-    <div class="panel-heading"><h2>本次过滤掉的岗位 · ${report.excluded.length} 个</h2><small>${esc(new Date(report.startedAt).toLocaleString('zh-CN'))}</small></div>
+    <div class="panel-heading"><h2>本次过滤掉的岗位 · ${excluded.length} 个</h2><small>${esc(new Date(report.startedAt).toLocaleString('zh-CN'))}</small></div>
     ${rendered ? `<div class="report-grid">${rendered}</div>` : `<div class="empty">${state.auto.running ? '正在筛选岗位' : '本次没有过滤掉岗位'}</div>`}
   </section>`;
 }
@@ -106,19 +155,31 @@ function recruitingEmailControls(busy) {
   const lookup = state.recruitingEmail;
   if (!lookup) return '';
   const count = checked.size || state.candidateIds.length;
+  const aboveEmailLimit = count > EMAIL_LOOKUP_LIMIT;
   const label = checked.size ? '查询选中岗位邮箱' : '查询招聘邮箱';
-  const status = lookup.error || (lookup.total ? `邮箱查询 ${lookup.completed}/${lookup.total}` : '');
-  return `<button class="button secondary small" data-action="lookup-recruiting-email" ${busy || !count || lookup.running ? 'disabled' : ''}>${lookup.running ? '正在查询邮箱…' : label}</button>${status ? `<span class="email-lookup-status" role="status">${esc(status)}</span>` : ''}`;
+  const limitNotice = aboveEmailLimit
+    ? (checked.size > EMAIL_LOOKUP_LIMIT
+      ? `已选 ${checked.size} 个，一次最多查询 ${EMAIL_LOOKUP_LIMIT} 个岗位，请缩小勾选范围`
+      : `共 ${count} 个岗位，一次最多查询 ${EMAIL_LOOKUP_LIMIT} 个，请先勾选不超过 ${EMAIL_LOOKUP_LIMIT} 个岗位`)
+    : '';
+  const status = lookup.running
+    ? (lookup.total ? `邮箱查询 ${lookup.completed}/${lookup.total}` : '')
+    : (limitNotice || lookup.error || (lookup.total ? `邮箱查询 ${lookup.completed}/${lookup.total}` : ''));
+  return `<button class="button secondary small" data-action="lookup-recruiting-email" ${busy || !count || aboveEmailLimit || lookup.running ? 'disabled' : ''}>${lookup.running ? '正在查询邮箱…' : label}</button>${status ? `<span class="email-lookup-status" role="status">${esc(status)}</span>` : ''}`;
 }
 function board() {
   const candidates = view === 'board';
   const submitted = new Set(state.submittedIds || []);
+  const candidateSet = new Set(state.candidateIds);
+  const restriction = activeRestriction();
   const jobs = state.jobs.filter(job => {
     if (view === 'submitted') return submitted.has(job.id);
-    return state.candidateIds.includes(job.id);
+    return candidateSet.has(job.id);
   });
   const title = candidates ? '符合条件的岗位' : '已打招呼岗位';
-  const emptyMessage = candidates ? state.auto.running ? '正在查找本次结果…' : ['error', 'paused'].includes(state.auto.phase)
+  const emptyMessage = candidates ? state.auto.running ? '正在查找本次结果…'
+    : restriction ? formatRestrictionNotice(restriction)
+    : ['error', 'paused'].includes(state.auto.phase)
     ? '本次搜索提前结束，当前没有已筛出的岗位。' : '暂无符合条件的岗位。点击「搜索并筛选」开始查找。'
     : '暂无已打招呼岗位。招呼确认发送后会显示在这里。';
   const busy = state.auto.running || state.runner.running || state.runner.busy;
@@ -144,17 +205,19 @@ function board() {
     coverage.set(district, totals);
   }
   const coverageSummary = [...coverage].map(([district, { scanned, limit }]) => `${district} ${scanned}/${limit}`).join('，');
+  const excludedCount = report ? report.excluded.filter(entry => !candidateSet.has(entry.jobId)).length : 0;
   const summary = browserNeedsVerification() ? '请在 BOSS 浏览器窗口完成安全验证后重新搜索'
+    : !state.auto.running && restriction ? esc(formatRestrictionSummary(restriction))
     : state.auto.phase === 'ready' ? `筛选完成 · 共 ${jobs.length} 个岗位` : state.auto.phase === 'idle' ? `共 ${jobs.length} 个岗位` : esc(state.auto.message);
   return `<section class="panel filter-panel" aria-labelledby="search-title">
     <div class="panel-heading"><h2 id="search-title">筛选岗位</h2><button type="button" class="button primary" data-action="screen" ${busy ? 'disabled' : ''}>搜索并筛选</button></div>
     <div class="search-options">
       <form id="search-filters-form" class="district-form">
-        <label for="districts">区县</label><input id="districts" type="text" value="${esc(state.config.districts.join('，'))}" placeholder="余杭区，西湖区" aria-describedby="district-help">
+        <label for="districts">区县</label><input id="districts" type="text" value="${esc(districtDraft ?? state.config.districts.join('，'))}" placeholder="余杭区，西湖区" aria-describedby="district-help">
         <button class="button secondary small" type="submit" ${busy ? 'disabled' : ''}>应用</button>
         <small id="district-help" class="muted filter-help">逗号分隔，各区县单独计算 JD 额度。留空不限区县。</small>
       </form>
-      <div class="search-summary"><span>${salaryRangeLabel(state.config)}</span>${report ? `<a href="#screen-report">本次过滤 ${report.excluded.length} 个</a>` : ''}
+      <div class="search-summary"><span>${salaryRangeLabel(state.config)}</span>${report ? `<a href="#screen-report">本次过滤 ${excludedCount} 个</a>` : ''}
         ${coverageSummary ? `<span class="muted" id="jd-coverage">本次 JD 读取 ${esc(coverageSummary)}</span>` : ''}
       </div>
     </div>
@@ -179,12 +242,14 @@ function detail() {
   const job = state.jobs.find(j => j.id === selected);
   if (!job) return '<div class="panel-heading"><h2>机会详情</h2></div><div class="empty"><div class="empty-symbol">◫</div><strong>选一个岗位，仔细看看。</strong>匹配依据、招呼草稿和 HR 回复<br>都会出现在这里。</div>';
   const draft = job.state === 'draft';
-  return `<div class="panel-heading"><h2>机会详情</h2>${badge(job)}</div><div class="detail-body"><h3 class="detail-title">${esc(job.title || '尚未读取职位')}</h3><div class="detail-company">${esc(job.company)} ${esc(job.recruiter)}</div><a class="text-button" href="${esc(job.url)}" target="_blank" rel="noreferrer">查看原职位 ↗</a><div class="detail-actions"><button class="button secondary small" data-action="inspect-job" data-id="${job.id}">读取详情</button>${draft ? `<button class="button secondary small" data-action="analyze" data-id="${job.id}">生成招呼 / 匹配</button>` : `<button class="button ghost small" data-action="bind" data-id="${job.id}">绑定当前会话</button>`}</div>${job.description ? `<div class="detail-label">职位要求</div><div class="detail-text">${esc(job.description)}</div>` : ''}${job.reasons.length ? `<div class="detail-label">匹配依据</div><ul>${job.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}${job.gaps.length ? `<div class="detail-label">待确认条件</div><ul>${job.gaps.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}<div class="detail-label">招呼草稿</div><textarea id="greeting-editor" aria-label="招呼草稿" ${draft ? '' : 'readonly'}>${esc(job.greeting || '')}</textarea><div class="field-help">${state.config.greetingMode === 'platform' ? '当前为平台默认招呼：只执行开聊，不额外发送这段草稿。' : '当前为自定义模式：只有页面支持编辑且未自动发出消息时才使用草稿。'}</div>${draft ? `<div class="detail-actions"><button class="button secondary small" data-action="save-greeting" data-id="${job.id}">保存草稿</button></div>` : ''}${job.lastMessage ? `<div class="detail-label">HR 最新回复</div><div class="detail-text">${esc(job.lastMessage)}</div><div class="detail-actions"><button class="button secondary small" data-action="reply-draft" data-id="${job.id}">生成回复建议</button></div><div id="reply-draft" class="detail-text"></div>` : ''}${job.state === 'resume_ready' ? `<div class="detail-label">准备发送的附件</div><div class="detail-text">${esc(job.resumeName || '尚未配置，请到设置中填写附件名称')}</div><div class="detail-actions"><button class="button primary small" data-action="resume" data-id="${job.id}">发送这份简历</button></div>` : ''}${job.note ? `<div class="detail-note">${esc(job.note)}</div>` : ''}${['uncertain', 'review', 'reply_review', 'resume_ready', 'waiting_reply'].includes(job.state) ? `<button class="button ghost small" data-action="reconcile" data-id="${job.id}">记录人工核查结果</button>` : ''}${state.mode === 'demo' && ['waiting_reply', 'reply_review', 'resume_ready'].includes(job.state) ? `<div class="divider"></div><div class="detail-label">演示：模拟 HR 回复</div><div class="detail-actions"><button class="button secondary small" data-action="demo-resume" data-id="${job.id}">请发一份简历</button><button class="button secondary small" data-action="demo-question" data-id="${job.id}">询问到岗时间</button></div>` : ''}</div>`;
+  const savedReply = replyDrafts.get(job.id);
+  const replySuggestion = savedReply && savedReply.lastIncoming === job.lastIncoming ? savedReply.text : '';
+  return `<div class="panel-heading"><h2>机会详情</h2>${badge(job)}</div><div class="detail-body"><h3 class="detail-title">${esc(job.title || '尚未读取职位')}</h3><div class="detail-company">${esc(job.company)} ${esc(job.recruiter)}</div><a class="text-button" href="${esc(job.url)}" target="_blank" rel="noreferrer">查看原职位 ↗</a><div class="detail-actions"><button class="button secondary small" data-action="inspect-job" data-id="${job.id}">读取详情</button>${draft ? `<button class="button secondary small" data-action="analyze" data-id="${job.id}">生成招呼 / 匹配</button>` : `<button class="button ghost small" data-action="bind" data-id="${job.id}">绑定当前会话</button>`}</div>${job.description ? `<div class="detail-label">职位要求</div><div class="detail-text">${esc(job.description)}</div>` : ''}${job.reasons.length ? `<div class="detail-label">匹配依据</div><ul>${job.reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}${job.gaps.length ? `<div class="detail-label">待确认条件</div><ul>${job.gaps.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}<div class="detail-label">招呼草稿</div><textarea id="greeting-editor" aria-label="招呼草稿" ${draft ? '' : 'readonly'}>${esc(job.greeting || '')}</textarea><div class="field-help">${state.config.greetingMode === 'platform' ? '当前为平台默认招呼：只执行开聊，不额外发送这段草稿。' : '当前为自定义模式：只有页面支持编辑且未自动发出消息时才使用草稿。'}</div>${draft ? `<div class="detail-actions"><button class="button secondary small" data-action="save-greeting" data-id="${job.id}">保存草稿</button></div>` : ''}${job.lastMessage ? `<div class="detail-label">HR 最新回复</div><div class="detail-text">${esc(job.lastMessage)}</div><div class="detail-actions"><button class="button secondary small" data-action="reply-draft" data-id="${job.id}">生成回复建议</button></div><div id="reply-draft" class="detail-text">${esc(replySuggestion)}</div>` : ''}${job.state === 'resume_ready' ? `<div class="detail-label">准备发送的附件</div><div class="detail-text">${esc(job.resumeName || '尚未配置，请到设置中填写附件名称')}</div><div class="detail-actions"><button class="button primary small" data-action="resume" data-id="${job.id}">发送这份简历</button></div>` : ''}${job.note ? `<div class="detail-note">${esc(job.note)}</div>` : ''}${['uncertain', 'review', 'reply_review', 'resume_ready', 'waiting_reply'].includes(job.state) ? `<button class="button ghost small" data-action="reconcile" data-id="${job.id}">记录人工核查结果</button>` : ''}${state.mode === 'demo' && ['waiting_reply', 'reply_review', 'resume_ready'].includes(job.state) ? `<div class="divider"></div><div class="detail-label">演示：模拟 HR 回复</div><div class="detail-actions"><button class="button secondary small" data-action="demo-resume" data-id="${job.id}">请发一份简历</button><button class="button secondary small" data-action="demo-question" data-id="${job.id}">询问到岗时间</button></div>` : ''}</div>`;
 }
 function settings() {
   const c = state.config;
   const useHttpAgent = c.recruitingEmailProvider === 'http';
-  return `<form id="settings-form" data-mode="${esc(state.mode)}" data-account="${esc(state.account)}">
+  return `<form id="settings-form" data-mode="${esc(state.mode)}" data-account="${esc(state.account)}" data-version="${esc(state.configVersion || '')}">
     <div class="settings-feedback"><span id="settings-status" role="status">${state.mode === 'real' ? '账号 1 和账号 2 共用设置，修改后自动保存' : '修改后自动保存'}</span></div>
     <div class="settings-grid">
       <section class="panel" aria-labelledby="filter-settings-title">
@@ -288,7 +353,7 @@ function history() {
     <div class="panel-heading"><h2>待核查的招呼 · ${needReview.length} 个</h2></div>
     <div class="job-list">${needReview.map(job => `<article class="job-row reply-row ${job.id === selected ? 'selected' : ''}" data-select="${esc(job.id)}" tabindex="0"><div><div class="job-title">${esc(job.title)}</div><div class="job-company">${esc(job.company)}</div></div>${badge(job)}</article>`).join('')}</div>
   </section><section class="panel detail-panel" id="job-detail">${detail()}</section></div>` : '';
-  const names = { filtered: '规则过滤', auto_started: '开始搜索筛选', auto_finished: '搜索筛选完成', auto_stopped: '搜索筛选停止', created: '加入清单', greeted: '招呼已发送', resume_sent: '简历已发送', reply: '收到回复', blocked: '操作暂停', uncertain: '结果待核查', check_failed: '检查未完成', reconciled: '人工核查', error: '发生异常' };
+  const names = { filtered: '规则过滤', auto_started: '开始搜索筛选', auto_cooldown: '冷却暂停', auto_finished: '搜索筛选完成', auto_stopped: '搜索筛选停止', created: '加入清单', greeted: '招呼已发送', resume_sent: '简历已发送', reply: '收到回复', blocked: '操作暂停', uncertain: '结果待核查', check_failed: '检查未完成', reconciled: '人工核查', error: '发生异常' };
   const events = timelineExpanded ? state.events : state.events.slice(0, timelinePreviewSize);
   return `${review}<section class="panel" aria-labelledby="history-timeline-title">
     <div class="panel-heading">
@@ -299,6 +364,93 @@ function history() {
     ${state.events.length > timelinePreviewSize ? `<div class="timeline-footer"><button type="button" class="button secondary small" data-action="toggle-timeline" aria-controls="history-timeline" aria-expanded="${timelineExpanded}">${timelineExpanded ? '收起' : '更多'}</button></div>` : ''}
   </section>`;
 }
+function captureFocus(root) {
+  const el = document.activeElement;
+  if (!el || !root.contains(el)) return null;
+  const selection = 'selectionStart' in el && typeof el.selectionStart === 'number'
+    ? { start: el.selectionStart, end: el.selectionEnd } : null;
+  if (el.id) return { selector: `#${CSS.escape(el.id)}`, selection };
+  if (el.dataset?.check) return { selector: `input[data-check="${CSS.escape(el.dataset.check)}"]` };
+  if (el.dataset?.select) return { selector: `[data-select="${CSS.escape(el.dataset.select)}"]` };
+  if (el.dataset?.action) {
+    const id = el.dataset.id ? `[data-id="${CSS.escape(el.dataset.id)}"]` : '';
+    return { selector: `[data-action="${CSS.escape(el.dataset.action)}"]${id}` };
+  }
+  if (el.dataset?.reportRule) return { selector: `[data-report-rule="${CSS.escape(el.dataset.reportRule)}"]` };
+  if (el.matches('button[type="submit"]') && el.closest('form')?.id) {
+    return { selector: `#${CSS.escape(el.closest('form').id)} button[type="submit"]` };
+  }
+  if (el.tagName === 'A' && el.getAttribute('href')) {
+    const href = `a[href="${CSS.escape(el.getAttribute('href'))}"]`;
+    const row = el.closest('[data-select]');
+    if (row) return { selector: `[data-select="${CSS.escape(row.dataset.select)}"] ${href}` };
+    const reportList = el.closest('[data-report-rule]');
+    if (reportList) return { selector: `[data-report-rule="${CSS.escape(reportList.dataset.reportRule)}"] ${href}` };
+    if (el.closest('#job-detail')) return { selector: `#job-detail ${href}` };
+    if (el.closest('.search-summary')) return { selector: `.search-summary ${href}` };
+    return { selector: href };
+  }
+  return null;
+}
+function restoreFocus(root, snapshot) {
+  if (!snapshot) return;
+  const target = root.querySelector(snapshot.selector);
+  if (!target || target.disabled || target.hidden) return;
+  target.focus({ preventScroll: true });
+  if (snapshot.selection && typeof target.setSelectionRange === 'function') {
+    try { target.setSelectionRange(snapshot.selection.start, snapshot.selection.end); } catch { /* Non-selectable input type. */ }
+  }
+}
+function syncSettingsForm(form, nextState, preserveStatus = false) {
+  const f = selector => form.querySelector(selector);
+  const c = nextState.config;
+  const setValue = (selector, value) => { const el = f(selector); if (el && el.value !== String(value)) el.value = String(value); };
+  const setChecked = (selector, value) => { const el = f(selector); if (el && el.checked !== !!value) el.checked = !!value; };
+  setValue('#keywords', c.keywords.join('，'));
+  setValue('#cities', c.cities.join('，'));
+  setValue('#min-salary', c.minSalaryK);
+  setValue('#max-salary', c.maxSalaryK);
+  setValue('#excludes', c.excludes.join('，'));
+  setValue('#jd-excludes', c.jdExcludes.join('，'));
+  setValue('#max-inactive-days', c.maxInactiveDays);
+  setValue('#auto-scan-limit', c.autoScanLimit);
+  setValue('#read-interval', c.readIntervalSeconds);
+  setValue('#profile', c.profile);
+  setChecked('#profile-confirmed', c.profileConfirmed);
+  setValue('#greeting-mode', c.greetingMode);
+  setValue('#default-greeting', c.defaultGreeting);
+  setValue('#resume-name', c.resumeName);
+  setValue('#batch-limit', c.batchLimit);
+  setValue('#poll-seconds', c.pollSeconds);
+  setChecked('#auto-resume', c.autoResume);
+  setValue('#greeting-interval', c.greetingIntervalSeconds);
+  setChecked('#ai-enabled', c.ai.enabled);
+  setValue('#ai-url', c.ai.baseUrl);
+  setValue('#ai-model', c.ai.model);
+  const aiKey = f('#ai-key');
+  if (aiKey) aiKey.placeholder = nextState.hasKey ? '已配置；留空保持当前密钥' : '尚未配置';
+  const provider = f('#recruiting-email-provider');
+  if (provider) {
+    setValue('#recruiting-email-provider', c.recruitingEmailProvider);
+    const hidden = c.recruitingEmailProvider !== 'http';
+    const httpWrap = f('#recruiting-agent-http');
+    const fields = f('#recruiting-agent-fields');
+    if (httpWrap) httpWrap.hidden = hidden;
+    if (fields) fields.disabled = hidden;
+    setValue('#recruiting-agent-url', c.recruitingEmailAgentUrl);
+    const agentToken = f('#recruiting-agent-token');
+    if (agentToken) agentToken.placeholder = nextState.recruitingEmail?.hasToken ? '已配置；留空保持当前令牌' : 'Agent 要求鉴权时填写';
+  }
+  form.dataset.mode = nextState.mode;
+  form.dataset.account = nextState.account;
+  form.dataset.version = nextState.configVersion || '';
+  settingsBaseConfig = structuredClone(c);
+  if (!preserveStatus) {
+    const status = f('#settings-status');
+    if (status) status.textContent = nextState.mode === 'real' ? '账号 1 和账号 2 共用设置，修改后自动保存' : '修改后自动保存';
+  }
+  toggleComposer();
+}
 function renderContent() {
   $('#login-button').hidden = view !== 'board' || state.mode !== 'real' || (state.browser.connected && !state.browser.warning);
   $('#login-button').textContent = state.account === 'secondary' ? '登录 BOSS 账号 2' : '登录 BOSS';
@@ -308,18 +460,20 @@ function renderContent() {
     for (const list of report.querySelectorAll('[data-report-rule]')) reportScroll.set(list.dataset.reportRule, list.scrollTop);
   }
   const content = $('#content');
+  const focusSnapshot = view === 'settings' ? null : captureFocus(content);
+  const detailScroll = [...content.querySelectorAll('#job-detail .detail-text')].map(el => el.scrollTop);
   if (view === 'settings') {
     if (settingsForm && (settingsDirty || settingsSave)) content.replaceChildren(settingsForm);
     else {
       content.innerHTML = settings();
       settingsForm = $('#settings-form');
+      settingsBaseConfig = structuredClone(state.config);
     }
   } else {
-    const timelineToggleFocused = view === 'history' && document.activeElement?.matches('[data-action="toggle-timeline"]');
     content.innerHTML = view === 'history' ? history() : board();
-    if (timelineToggleFocused) $('[data-action="toggle-timeline"]')?.focus({ preventScroll: true });
   }
   for (const list of document.querySelectorAll('[data-report-rule]')) list.scrollTop = reportScroll.get(list.dataset.reportRule) || 0;
+  [...content.querySelectorAll('#job-detail .detail-text')].forEach((el, index) => { if (detailScroll[index]) el.scrollTop = detailScroll[index]; });
   if (view === 'settings') toggleComposer();
   if ($('#job-detail')) {
     if (state.config.greetingMode === 'platform') {
@@ -334,6 +488,7 @@ function renderContent() {
     const job = state.jobs.find(j => j.id === selected);
     if (job && ['review', 'queued', 'filtered'].includes(job.state)) $('#job-detail .detail-body')?.insertAdjacentHTML('beforeend', `<div class="detail-actions"><button class="button secondary small" data-action="reset-job" data-id="${job.id}">返回草稿重新审核</button></div>`);
   }
+  restoreFocus(content, focusSnapshot);
 }
 function toggleComposer() {
   const compose = $('#greeting-mode')?.value === 'compose';
@@ -395,16 +550,25 @@ async function action(name, id) {
       case 'demo': await api('/mode', { mode: state.mode === 'demo' ? 'real' : 'demo' }); selected = ''; checked.clear(); await refresh(); renderContent(); toast(state.mode === 'demo' ? '已进入隔离的本地演示。可以筛选岗位后勾选打招呼。' : '已返回真实工作区'); break;
       case 'visible': await api('/browser', { headless: false }); toast('已打开浏览器窗口，请在窗口内操作登录。'); break;
       case 'reset-job': await api('/jobs/reset', { id }); toast('已返回草稿，请重新核对。'); break;
-      case 'screen':
+      case 'screen': {
+        const pendingDistricts = districtDraft ?? $('#districts')?.value;
+        if (pendingDistricts !== undefined && pendingDistricts !== state.config.districts.join('，')) {
+          state = await api('/settings/districts', { districts: pendingDistricts });
+          districtDraft = null;
+        }
         state = await api('/jobs/screen', {});
         checked.clear(); selected = ''; renderContent();
         toast('正在搜索并筛选岗位'); break;
+      }
       case 'greet-selected': await api('/jobs/greet-selected', { ids: [...checked] }); checked.clear(); selected = ''; toast('正在给选中岗位打招呼，成功后可在「已打招呼」查看'); break;
-      case 'lookup-recruiting-email':
+      case 'lookup-recruiting-email': {
+        const targetCount = checked.size || state.candidateIds.length;
+        if (targetCount > EMAIL_LOOKUP_LIMIT) { toast(`一次最多查询 ${EMAIL_LOOKUP_LIMIT} 个岗位，请缩小勾选范围`, true); return; }
         if (state.config.recruitingEmailProvider === 'http' && !state.config.recruitingEmailAgentUrl) { await navigate('settings'); $('#recruiting-agent-url')?.focus(); toast('请填写邮箱查询 Agent 地址并保存'); return; }
         state = await api('/jobs/recruiting-email', checked.size ? { ids: [...checked] } : {});
         renderContent();
         return;
+      }
       case 'monitor': await api('/monitor', {}); toast('回复监听已开启'); break;
       case 'check': await api('/check', {}); toast('回复检查结束，请查看待办或操作记录。'); break;
       case 'inspect-job': await api('/inspect', { id }); toast('岗位详情已更新，请核对公司和招聘者。'); break;
@@ -412,7 +576,15 @@ async function action(name, id) {
       case 'save-greeting': await api('/jobs/update', { id, greeting: $('#greeting-editor').value }); toast('招呼草稿已保存'); break;
       case 'bind': await api('/jobs/bind', { id }); toast('已核实并绑定当前会话'); break;
       case 'resume': await api('/resume', { id }); toast('简历任务结束，请查看实际结果。'); break;
-      case 'reply-draft': { const result = await api('/jobs/reply', { id }); $('#reply-draft').textContent = result.text; toast('仅生成建议，请自行核对后到 BOSS 回复。'); return; }
+      case 'reply-draft': {
+        const result = await api('/jobs/reply', { id });
+        const job = state.jobs.find(j => j.id === id);
+        replyDrafts.set(id, { lastIncoming: job?.lastIncoming || '', text: result.text });
+        const box = $('#reply-draft');
+        if (box) box.textContent = result.text;
+        else renderContent();
+        toast('仅生成建议，请自行核对后到 BOSS 回复。'); return;
+      }
       case 'demo-resume': case 'demo-question': await api('/demo/reply', { id, message: name === 'demo-resume' ? '您好，请发一份附件简历，谢谢。' : '您好，您最快什么时候可以到岗？' }); await api('/check', {}); toast('模拟回复已加入，已检查处理结果。'); break;
     }
     await refresh(false); if (['board', 'submitted', 'history'].includes(view)) renderContent();
@@ -452,6 +624,7 @@ document.addEventListener('change', async event => {
   }
 });
 document.addEventListener('input', event => {
+  if (event.target.id === 'districts') { districtDraft = event.target.value; return; }
   if (!event.target.closest('#settings-form') || event.target.type === 'file') return;
   if (event.target.id === 'profile') $('#profile-confirmed').checked = false;
   scheduleSettings();
@@ -459,12 +632,13 @@ document.addEventListener('input', event => {
 function settingsRequest(form) {
   const $ = selector => form.querySelector(selector);
   const listValue = id => $(id).value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
-  const config = { ...state.config, profile: $('#profile').value, profileConfirmed: $('#profile-confirmed').checked, keywords: listValue('#keywords'), cities: listValue('#cities'), minSalaryK: Number($('#min-salary').value), maxSalaryK: Number($('#max-salary').value), excludes: listValue('#excludes'), jdExcludes: listValue('#jd-excludes'), maxInactiveDays: Number($('#max-inactive-days').value), autoScanLimit: Number($('#auto-scan-limit').value), defaultGreeting: $('#default-greeting').value, greetingMode: $('#greeting-mode').value, resumeName: $('#resume-name').value.trim(), batchLimit: Number($('#batch-limit').value), pollSeconds: Number($('#poll-seconds').value), autoResume: $('#auto-resume').checked, ai: { enabled: $('#ai-enabled').checked, baseUrl: $('#ai-url').value.trim(), model: $('#ai-model').value.trim() } };
+  const base = settingsBaseConfig || state.config;
+  const config = { ...base, profile: $('#profile').value, profileConfirmed: $('#profile-confirmed').checked, keywords: listValue('#keywords'), cities: listValue('#cities'), minSalaryK: Number($('#min-salary').value), maxSalaryK: Number($('#max-salary').value), excludes: listValue('#excludes'), jdExcludes: listValue('#jd-excludes'), maxInactiveDays: Number($('#max-inactive-days').value), autoScanLimit: Number($('#auto-scan-limit').value), defaultGreeting: $('#default-greeting').value, greetingMode: $('#greeting-mode').value, resumeName: $('#resume-name').value.trim(), batchLimit: Number($('#batch-limit').value), pollSeconds: Number($('#poll-seconds').value), autoResume: $('#auto-resume').checked, ai: { enabled: $('#ai-enabled').checked, baseUrl: $('#ai-url').value.trim(), model: $('#ai-model').value.trim() } };
   if ($('#recruiting-email-provider')) config.recruitingEmailProvider = $('#recruiting-email-provider').value;
   config.readIntervalSeconds = Number($('#read-interval').value);
   config.greetingIntervalSeconds = Number($('#greeting-interval').value);
   if (config.recruitingEmailProvider === 'http' && $('#recruiting-agent-url')) config.recruitingEmailAgentUrl = $('#recruiting-agent-url').value.trim();
-  return { mode: form.dataset.mode, account: form.dataset.account, config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,
+  return { mode: form.dataset.mode, account: form.dataset.account, baseVersion: form.dataset.version || '', baseConfig: base, config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,
     recruitingAgentToken: config.recruitingEmailProvider === 'http' ? $('#recruiting-agent-token')?.value : undefined,
     clearRecruitingAgentToken: config.recruitingEmailProvider === 'http' && $('#clear-recruiting-agent-token')?.checked };
 }
@@ -513,7 +687,11 @@ async function flushSettings() {
         const saved = await api('/settings', body);
         retries = 0;
         state.config = saved.config;
+        state.configVersion = saved.configVersion;
         state.hasKey = saved.hasKey;
+        if (state.recruitingEmail) state.recruitingEmail.hasToken = saved.hasRecruitingAgentToken;
+        form.dataset.version = saved.configVersion || '';
+        settingsBaseConfig = structuredClone(saved.config);
         const aiKey = form.querySelector('#ai-key'), agentToken = form.querySelector('#recruiting-agent-token');
         if (aiKey.value === body.apiKey) aiKey.value = '';
         aiKey.placeholder = saved.hasKey ? '已配置；留空保持当前密钥' : '尚未配置';
@@ -523,6 +701,7 @@ async function flushSettings() {
           agentToken.placeholder = saved.hasRecruitingAgentToken ? '已配置；留空保持当前令牌' : 'Agent 要求鉴权时填写';
           if (body.clearRecruitingAgentToken) form.querySelector('#clear-recruiting-agent-token').checked = false;
         }
+        if (!settingsDirty) syncSettingsForm(form, state, true);
         status.textContent = '设置已自动保存';
       } catch (error) {
         const hasNewEdits = settingsDirty;
@@ -539,7 +718,7 @@ async function flushSettings() {
             return false;
           }
         }
-        if (error.status === 409 && error.code !== 'workspace_changed' && retries < 3) {
+        if (error.status === 409 && !['workspace_changed', 'settings_conflict'].includes(error.code) && retries < 3) {
           status.textContent = '服务暂时忙碌，正在等待重试…';
           await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** retries++));
           continue;
@@ -567,6 +746,7 @@ document.addEventListener('submit', async event => {
       case 'import-form': await api('/jobs/import', { urls: $('#job-urls').value.split(/\s+/).filter(Boolean) }); $('#import-dialog').close(); $('#job-urls').value = ''; await refresh(false); renderContent(); toast('链接已加入清单，请读取详情。'); break;
       case 'search-filters-form': {
         state = await api('/settings/districts', { districts: $('#districts').value });
+        districtDraft = null;
         checked.clear(); selected = ''; await refresh(false); renderContent();
         toast('筛选条件已应用，可点击「搜索并筛选」查找岗位');
         break;
@@ -576,4 +756,4 @@ document.addEventListener('submit', async event => {
   } catch (error) { toast(error.message, true); } finally { pending = false; }
 });
 await refresh(false).then(renderContent).catch(error => { $('#connection-status').textContent = '本地服务未连接'; toast(error.message, true); });
-setInterval(() => { if (!pending && !settingsSave) refresh().catch(() => $('#connection-status').textContent = '连接中断，请检查启动窗口'); }, 2000);
+setInterval(() => { if (!pending && !settingsSave) refresh(true, true).catch(() => $('#connection-status').textContent = '连接中断，请检查启动窗口'); }, 2000);
