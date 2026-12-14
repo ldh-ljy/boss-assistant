@@ -88,18 +88,23 @@ test('local API rejects cross-site requests; UI works at desktop and narrow widt
       };
     });
     await page.click('[data-view="settings"]');
-    await page.$eval('#auto-scan-limit', field => {
-      (field as HTMLInputElement).value = '500';
-      field.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    assert.equal(await page.$eval('#batch-pause-minutes', field => (field as HTMLInputElement).value), '2');
+    for (const [selector, value] of [['#auto-scan-limit', '500'], ['#batch-pause-minutes', '3.5']]) {
+      await page.$eval(selector, (field, value) => {
+        (field as HTMLInputElement).value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }, value);
+    }
     await page.click('[data-view="board"]');
     await page.locator('[data-action="screen"]').click();
     await page.waitForFunction(() => document.querySelector('#toast')?.textContent?.includes('等待筛选设置保存'));
     assert.equal(runtime.store.config().autoScanLimit, 3, 'search waits for the pending settings update');
+    assert.equal(runtime.store.config().batchPauseMinutes, 2, 'batch pause waits for the pending settings update');
     assert.equal(runtime.auto.running, false);
     await page.evaluate(() => window.dispatchEvent(new Event('release-settings-save')));
     await page.waitForFunction(() => document.querySelector('.candidate-summary')?.textContent?.includes('筛选完成 · 共 0 个岗位'));
     assert.equal(runtime.store.config().autoScanLimit, 500);
+    assert.equal(runtime.store.config().batchPauseMinutes, 3.5);
     assert.equal(runtime.store.events().find(event => event.kind === 'auto_started')?.detail, '搜索筛选：每区县上限 500，共 1 个区县');
     assert.ok(runtime.store.jobs().every(job => job.state === 'filtered'));
     assert.equal(await page.$$eval('[data-report-rule="区县不匹配"] li', rows => rows.length), 3);
@@ -352,7 +357,7 @@ test('settings autosave preserves drafts, ignores inactive Agent fields and retr
     await waitSaved();
     assert.equal(runtime.store.config().batchLimit, 50);
 
-    for (const [field, value] of [['#read-interval', '3.5'], ['#greeting-interval', '15']]) {
+    for (const [field, value] of [['#read-interval', '3.5'], ['#batch-pause-minutes', '2.5'], ['#greeting-interval', '15']]) {
       await page.$eval(field, (element, value) => {
         (element as HTMLInputElement).value = value;
         element.dispatchEvent(new Event('input', { bubbles: true }));
@@ -360,6 +365,7 @@ test('settings autosave preserves drafts, ignores inactive Agent fields and retr
     }
     await waitSaved();
     assert.equal(runtime.store.config().readIntervalSeconds, 3.5);
+    assert.equal(runtime.store.config().batchPauseMinutes, 2.5);
     assert.equal(runtime.store.config().greetingIntervalSeconds, 15);
 
     await page.select('#recruiting-email-provider', 'http');
@@ -385,6 +391,7 @@ test('settings autosave preserves drafts, ignores inactive Agent fields and retr
     await page.waitForSelector('#max-salary');
     assert.equal(await page.$eval('#max-salary', input => (input as HTMLInputElement).value), '28');
     assert.equal(await page.$eval('#read-interval', input => (input as HTMLInputElement).value), '3.5');
+    assert.equal(await page.$eval('#batch-pause-minutes', input => (input as HTMLInputElement).value), '2.5');
     assert.equal(await page.$eval('#greeting-interval', input => (input as HTMLInputElement).value), '15');
     assert.equal(await page.$eval('#recruiting-email-provider', select => (select as HTMLSelectElement).value), 'claude');
   } finally { await browser.close(); await runtime.close(); await new Promise<void>(resolve => server.close(() => resolve())); removeTestDir(dir); }

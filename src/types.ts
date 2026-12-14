@@ -48,6 +48,7 @@ export const configSchema = z.object({
   maxInactiveDays: z.number().int().min(0).max(365).default(7),
   autoScanLimit: z.number().int().min(1).default(50),
   readIntervalSeconds: z.number().min(1.5).max(60).refine(value => Number.isInteger(value * 2), '请以 0.5 秒为单位').default(1.5),
+  batchPauseMinutes: z.number().min(0).max(60).refine(value => Number.isInteger(value * 2), '请以 0.5 分钟为单位').default(2),
   greetingIntervalSeconds: z.number().int().min(8).max(120).default(8),
   defaultGreeting: z.string().max(500, '手动招呼模板不能超过 500 个字符。').default('您好，我对这个岗位很感兴趣，希望有机会进一步沟通。'),
   resumeName: z.string().max(200, '附件简历名称不能超过 200 个字符。').default(''),

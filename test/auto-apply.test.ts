@@ -204,7 +204,7 @@ test('automatic progress does not claim listening after the listener stops', asy
   } finally { f.close(); }
 });
 
-test('screening pauses 5 minutes after every 100 processed jobs and stops immediately when paused during cooldown', async () => {
+test('screening pauses configured minutes (default 2) after every 100 processed jobs and stops immediately when paused during cooldown', async () => {
   const store = new Store(':memory:');
   store.saveConfig({ keywords: ['Python'], autoScanLimit: 250, jdExcludes: [] });
   const inspected: string[] = [];
@@ -225,7 +225,6 @@ test('screening pauses 5 minutes after every 100 processed jobs and stops immedi
   let lastInspectedAtSleep = -1;
   const auto = new AutoApply(store, adapter, runner, () => store.config(), fn => fn(), undefined, {
     every: BATCH_PAUSE_EVERY,
-    durationMs: BATCH_PAUSE_MS,
     async sleep(ms) {
       if (lastInspectedAtSleep !== inspected.length) {
         cooldownPauses++;
@@ -237,13 +236,34 @@ test('screening pauses 5 minutes after every 100 processed jobs and stops immedi
   });
   try {
     assert.equal(BATCH_PAUSE_EVERY, 100);
-    assert.equal(BATCH_PAUSE_MS, 5 * 60_000);
+    assert.equal(BATCH_PAUSE_MS, 2 * 60_000);
+    assert.equal(store.config().batchPauseMinutes, 2);
     await auto.screen();
     assert.equal(inspected.length, 205);
     assert.equal(cooldownPauses, 2, 'pauses after job 100 and job 200, not after 205');
     assert.equal(sleptMs, 2 * BATCH_PAUSE_MS);
     assert.deepEqual(phases, ['cooling', 'cooling']);
     assert.equal((store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='auto_cooldown'").get() as { n: number }).n, 2);
+
+    // Changing batchPauseMinutes in settings takes effect on the next run (including 0 to disable).
+    store.saveConfig({ ...store.config(), batchPauseMinutes: 3.5 });
+    inspected.length = 0;
+    sleptMs = 0;
+    cooldownPauses = 0;
+    lastInspectedAtSleep = -1;
+    await auto.screen();
+    assert.equal(cooldownPauses, 2);
+    assert.equal(sleptMs, 2 * 3.5 * 60_000);
+
+    store.saveConfig({ ...store.config(), batchPauseMinutes: 0 });
+    inspected.length = 0;
+    sleptMs = 0;
+    cooldownPauses = 0;
+    lastInspectedAtSleep = -1;
+    await auto.screen();
+    assert.equal(inspected.length, 205);
+    assert.equal(cooldownPauses, 0);
+    assert.equal(sleptMs, 0);
 
     // Stopping during cooldown terminates immediately before inspecting job 101.
     const store2 = new Store(':memory:');
@@ -260,7 +280,6 @@ test('screening pauses 5 minutes after every 100 processed jobs and stops immedi
     const runner2 = new Runner(store2, adapter2, () => store2.config(), fn => fn());
     const auto2 = new AutoApply(store2, adapter2, runner2, () => store2.config(), fn => fn(), undefined, {
       every: BATCH_PAUSE_EVERY,
-      durationMs: BATCH_PAUSE_MS,
       async sleep() { auto2.stop(); },
     });
     try {

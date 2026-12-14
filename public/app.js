@@ -310,8 +310,11 @@ function settings() {
             <div><label for="auto-scan-limit">单次筛选读取 JD 上限</label><input id="auto-scan-limit" type="number" min="1" max="${Number.MAX_SAFE_INTEGER}" step="1" value="${c.autoScanLimit}" aria-describedby="auto-scan-limit-help" required><div id="auto-scan-limit-help" class="field-help">每个区县各用此额度，按关键词平分。留空区县时全体岗位共用一份额度。保存后从下一次搜索生效。</div></div>
           </div>
           <div class="field-help">不活跃天数填 0 关闭，BOSS 未显示活跃状态时保留岗位。</div>
-          <label for="read-interval">搜索与读取岗位间隔 / 秒</label>
-          <input id="read-interval" type="number" min="1.5" max="60" step="0.5" value="${c.readIntervalSeconds}" required>
+          <div class="form-row">
+            <div><label for="read-interval">搜索与读取岗位间隔 / 秒</label><input id="read-interval" type="number" min="1.5" max="60" step="0.5" value="${c.readIntervalSeconds}" required></div>
+            <div><label for="batch-pause-minutes">每 100 个岗位停顿 / 分钟</label><input id="batch-pause-minutes" type="number" min="0" max="60" step="0.5" value="${c.batchPauseMinutes}" aria-describedby="batch-pause-help" required></div>
+          </div>
+          <div id="batch-pause-help" class="field-help">连续处理满 100 个岗位后自动暂停设定时长再继续，填 0 关闭。</div>
         </div>
       </section>
       <section class="panel" aria-labelledby="profile-settings-title">
@@ -451,6 +454,7 @@ function syncSettingsForm(form, nextState, preserveStatus = false) {
   setValue('#max-inactive-days', c.maxInactiveDays);
   setValue('#auto-scan-limit', c.autoScanLimit);
   setValue('#read-interval', c.readIntervalSeconds);
+  setValue('#batch-pause-minutes', c.batchPauseMinutes);
   setValue('#profile', c.profile);
   setChecked('#profile-confirmed', c.profileConfirmed);
   setValue('#greeting-mode', c.greetingMode);
@@ -712,6 +716,7 @@ function settingsRequest(form) {
   const config = { ...base, profile: $('#profile').value, profileConfirmed: $('#profile-confirmed').checked, keywords: listValue('#keywords'), cities: listValue('#cities'), minSalaryK: Number($('#min-salary').value), maxSalaryK: Number($('#max-salary').value), excludes: listValue('#excludes'), jdExcludes: listValue('#jd-excludes'), maxInactiveDays: Number($('#max-inactive-days').value), autoScanLimit: Number($('#auto-scan-limit').value), defaultGreeting: $('#default-greeting').value, greetingMode: $('#greeting-mode').value, resumeName: $('#resume-name').value.trim(), batchLimit: Number($('#batch-limit').value), pollSeconds: Number($('#poll-seconds').value), autoResume: $('#auto-resume').checked, ai: { enabled: $('#ai-enabled').checked, baseUrl: $('#ai-url').value.trim(), model: $('#ai-model').value.trim() } };
   if ($('#recruiting-email-provider')) config.recruitingEmailProvider = $('#recruiting-email-provider').value;
   config.readIntervalSeconds = Number($('#read-interval').value);
+  config.batchPauseMinutes = Number($('#batch-pause-minutes').value);
   config.greetingIntervalSeconds = Number($('#greeting-interval').value);
   if (config.recruitingEmailProvider === 'http' && $('#recruiting-agent-url')) config.recruitingEmailAgentUrl = $('#recruiting-agent-url').value.trim();
   return { mode: form.dataset.mode, account: form.dataset.account, baseVersion: form.dataset.version || '', baseConfig: base, config, apiKey: $('#ai-key').value, clearKey: $('#clear-key').checked,

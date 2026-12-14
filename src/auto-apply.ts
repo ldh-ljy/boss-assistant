@@ -7,10 +7,11 @@ import type { PaceOperation } from './operation-pace.js';
 import { PausedError, PlatformRestrictionError, jobUrl, type Adapter, type Config, type FilterIssue, type Job, type ScreenReport } from './types.js';
 
 export const BATCH_PAUSE_EVERY = 100;
-export const BATCH_PAUSE_MS = 5 * 60_000;
+export const BATCH_PAUSE_DEFAULT_MINUTES = 2;
+export const BATCH_PAUSE_MS = BATCH_PAUSE_DEFAULT_MINUTES * 60_000;
 export interface BatchCooldownOptions {
   every: number;
-  durationMs: number;
+  durationMs?: number;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -54,7 +55,7 @@ export class AutoApply {
   constructor(readonly store: Store, readonly adapter: Adapter, readonly runner: Runner, readonly settings: () => Config,
     readonly exclusive: <T>(fn: () => Promise<T>) => Promise<T>,
     private readonly paceRead?: PaceOperation,
-    private readonly batchCooldown: BatchCooldownOptions = { every: BATCH_PAUSE_EVERY, durationMs: BATCH_PAUSE_MS }) { this.report = store.screenReport(); }
+    private readonly batchCooldown: BatchCooldownOptions = { every: BATCH_PAUSE_EVERY }) { this.report = store.screenReport(); }
   status() {
     if (!this.running && this.progress.phase === 'monitoring' && !this.runner.monitoring) { this.progress.phase = 'paused'; this.progress.message = '回复监听已停止，请查看操作记录后重新开启'; }
     const report = this.report ? (() => {
@@ -143,10 +144,14 @@ export class AutoApply {
     this.store.event(null, 'auto_started', `搜索筛选：${limitLabel}`);
     this.done = this.run(config, coverage, analyze); return this.done;
   }
-  private async pauseForCooldown(processed: number) {
-    const { durationMs, sleep = (ms: number) => sleepMs(ms) } = this.batchCooldown;
-    const minutes = Math.max(1, Math.round(durationMs / 60_000));
-    this.store.event(null, 'auto_cooldown', `已连续处理 ${processed} 个岗位，暂停 ${minutes} 分钟以降低访问频率`);
+  private batchPauseDurationMs() {
+    return this.batchCooldown.durationMs ?? Math.round(this.settings().batchPauseMinutes * 60_000);
+  }
+  private async pauseForCooldown(processed: number, durationMs: number) {
+    const { sleep = (ms: number) => sleepMs(ms) } = this.batchCooldown;
+    const minutes = Math.round((durationMs / 60_000) * 10) / 10;
+    const durationLabel = minutes >= 1 ? `${minutes} 分钟` : formatCooldownRemaining(durationMs);
+    this.store.event(null, 'auto_cooldown', `已连续处理 ${processed} 个岗位，暂停 ${durationLabel}以降低访问频率`);
     let remaining = durationMs;
     const deadline = Date.now() + durationMs;
     const useClock = !this.batchCooldown.sleep;
@@ -200,8 +205,9 @@ export class AutoApply {
         this.recordExclusion(job.id, [{ rule: '已在队列或已处理', detail: '岗位已有处理记录，本次跳过' }]);
         continue;
       }
-      if (processed > 0 && this.batchCooldown.every > 0 && this.batchCooldown.durationMs > 0 && processed % this.batchCooldown.every === 0) {
-        await this.pauseForCooldown(processed);
+      const cooldownMs = this.batchPauseDurationMs();
+      if (processed > 0 && this.batchCooldown.every > 0 && cooldownMs > 0 && processed % this.batchCooldown.every === 0) {
+        await this.pauseForCooldown(processed, cooldownMs);
       }
       this.progress.phase = 'reading'; this.progress.message = `核对岗位：${job?.title || candidate.title || url}`;
       await this.paceRead?.(this.checkpoint);
