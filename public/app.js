@@ -3,7 +3,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;
 let token = $('meta[name="session-token"]').content;
 let state, view = 'board', selected = '', checked = new Set(), pending = false, toastTimer, reconcileId = '', lastFailureId;
 let settingsTimer, settingsDirty = false, settingsSave, settingsForm, settingsBaseConfig;
-let districtDraft = null, lastSnapshotJson = '';
+let districtDraft = null, lastSnapshotJson = '', highlightDuplicateRecipients = false;
 const replyDrafts = new Map();
 const EMAIL_LOOKUP_LIMIT = 200;
 const timelinePreviewSize = 10;
@@ -36,7 +36,7 @@ async function api(path, body, sessionToken = token) {
   }
   const response = await fetch(`/api${path}`, { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error || '操作失败'), { status: response.status, code: result.code });
+  if (!response.ok) throw Object.assign(new Error(result.error || '操作失败'), { status: response.status, code: result.code, groups: result.groups });
   return result;
 }
 async function renewSettingsSession(mode, account) {
@@ -57,7 +57,7 @@ async function refresh(render = true, fromPoll = false) {
   lastSnapshotJson = nextSnapshotJson;
   const workspaceChanged = previous && (state.mode !== previous.mode || state.account !== previous.account);
   if (workspaceChanged) {
-    checked.clear(); selected = ''; lastFailureId = undefined; districtDraft = null; replyDrafts.clear();
+    checked.clear(); selected = ''; lastFailureId = undefined; districtDraft = null; replyDrafts.clear(); highlightDuplicateRecipients = false;
     if (!settingsDirty && !settingsSave) { settingsForm = undefined; settingsBaseConfig = undefined; }
   }
   const failure = state.events.find(event => ['blocked', 'uncertain', 'error', 'auto_stopped'].includes(event.kind));
@@ -167,6 +167,25 @@ function recruitingEmailControls(busy) {
     : (limitNotice || lookup.error || (lookup.total ? `邮箱查询 ${lookup.completed}/${lookup.total}` : ''));
   return `<button class="button secondary small" data-action="lookup-recruiting-email" ${busy || !count || aboveEmailLimit || lookup.running ? 'disabled' : ''}>${lookup.running ? '正在查询邮箱…' : label}</button>${status ? `<span class="email-lookup-status" role="status">${esc(status)}</span>` : ''}`;
 }
+function findDuplicateRecipientGroups(jobs) {
+  const byRecipient = new Map();
+  for (const job of jobs) {
+    if (!checked.has(job.id) || !job.company || !job.recruiter) continue;
+    const key = `${job.company}\0${job.recruiter}`;
+    const group = byRecipient.get(key);
+    if (group) group.jobIds.push(job.id);
+    else byRecipient.set(key, { company: job.company, recruiter: job.recruiter, jobIds: [job.id] });
+  }
+  return [...byRecipient.values()]
+    .filter(group => group.jobIds.length > 1)
+    .map((group, index) => ({ ...group, index: index + 1 }));
+}
+function scrollToDuplicateJob(id, focusCheckbox = false) {
+  if (!id) return;
+  const row = document.querySelector(`[data-select="${CSS.escape(id)}"]`);
+  row?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (focusCheckbox) row?.querySelector('input[data-check]')?.focus({ preventScroll: true });
+}
 function board() {
   const candidates = view === 'board';
   const submitted = new Set(state.submittedIds || []);
@@ -176,6 +195,12 @@ function board() {
     if (view === 'submitted') return submitted.has(job.id);
     return candidateSet.has(job.id);
   });
+  const duplicateGroups = candidates && highlightDuplicateRecipients ? findDuplicateRecipientGroups(jobs) : [];
+  if (candidates && highlightDuplicateRecipients && !duplicateGroups.length) highlightDuplicateRecipients = false;
+  const duplicateByJobId = new Map();
+  for (const group of duplicateGroups) {
+    for (const jobId of group.jobIds) duplicateByJobId.set(jobId, group);
+  }
   const title = candidates ? '符合条件的岗位' : '已打招呼岗位';
   const emptyMessage = candidates ? state.auto.running ? '正在查找本次结果…'
     : restriction ? formatRestrictionNotice(restriction)
@@ -185,11 +210,21 @@ function board() {
   const busy = state.auto.running || state.runner.running || state.runner.busy;
   const allSelected = jobs.length > 0 && jobs.every(job => checked.has(job.id));
   const aboveLimit = checked.size > state.config.batchLimit;
-  const rows = jobs.map(job => `<article class="job-row ${!candidates ? 'reply-row' : ''} ${job.id === selected ? 'selected' : ''}" data-select="${esc(job.id)}" tabindex="0">
+  const rows = jobs.map(job => {
+    const dup = candidates ? duplicateByJobId.get(job.id) : null;
+    return `<article class="job-row ${!candidates ? 'reply-row' : ''} ${job.id === selected ? 'selected' : ''} ${dup ? 'duplicate-recipient' : ''}" data-select="${esc(job.id)}" ${dup ? `data-duplicate-group="${dup.index}"` : ''} tabindex="0">
     ${!candidates ? '' : `<input type="checkbox" aria-label="选择 ${esc(job.title)}" data-check="${esc(job.id)}" ${checked.has(job.id) ? 'checked' : ''}>`}
-    <div><div class="job-heading"><div class="job-title">${esc(job.title)}</div>${candidates ? `<span class="job-detail-hint">${job.id === selected ? '收起详情' : '查看详情'}</span>` : ''}</div><div class="job-company">${esc([job.company, job.recruiter, job.workAddress || job.location].filter(Boolean).join(' · '))}</div><div class="job-meta"><span class="salary">${esc(job.salary || '薪资未标注')}</span>${!candidates ? '' : `<span class="job-activity">HR 最近活跃：${esc(activityLabel(job) || '未标注')}</span>`}</div>${candidates ? recruitingEmailCard(job.id) : ''}</div>
+    <div><div class="job-heading"><div class="job-title">${esc(job.title)}</div>${dup ? `<span class="badge amber duplicate-badge" data-duplicate-group="${dup.index}">同公司/招聘者 · 第 ${dup.index} 组（已选 ${dup.jobIds.length} 个）</span>` : ''}${candidates ? `<span class="job-detail-hint">${job.id === selected ? '收起详情' : '查看详情'}</span>` : ''}</div><div class="job-company">${esc([job.company, job.recruiter, job.workAddress || job.location].filter(Boolean).join(' · '))}</div><div class="job-meta"><span class="salary">${esc(job.salary || '薪资未标注')}</span>${!candidates ? '' : `<span class="job-activity">HR 最近活跃：${esc(activityLabel(job) || '未标注')}</span>`}</div>${candidates ? recruitingEmailCard(job.id) : ''}</div>
     ${candidates ? '' : `<div class="job-side">${badge(job)}</div>`}
-  </article>${candidates && job.id === selected ? `<div class="candidate-detail" id="job-detail">${detail()}${recruitingEmailCard(job.id, true)}</div>` : ''}`).join('');
+  </article>${candidates && job.id === selected ? `<div class="candidate-detail" id="job-detail">${detail()}${recruitingEmailCard(job.id, true)}</div>` : ''}`;
+  }).join('');
+  const duplicateBanner = duplicateGroups.length ? `<div class="duplicate-banner" role="alert">
+    <div class="duplicate-banner-text">
+      <strong>本次选择中有同公司、同招聘者岗位</strong>，每组请只保留 1 个（已在下方标注）：
+      <span class="duplicate-groups">${duplicateGroups.map(group => `<button type="button" class="duplicate-group-chip" data-action="focus-duplicate" data-id="${esc(group.jobIds[0])}">第 ${group.index} 组：${esc(group.company)} · ${esc(group.recruiter)}（${group.jobIds.length} 个）</button>`).join('')}</span>
+    </div>
+    <button type="button" class="button secondary small" data-action="dedupe-selected">每组仅保留第 1 个</button>
+  </div>` : '';
   const jobList = `<div class="job-list">${rows || `<div class="empty">${emptyMessage}</div>`}</div>`;
   if (!candidates) return `<div class="work-grid">
     <section class="panel"><div class="panel-heading"><h2>${title}</h2><div class="button-row"><button class="button secondary small" data-action="check">检查回复</button><button class="button secondary small" data-action="monitor">开启回复监听</button><button class="button ghost small" data-action="pause">暂停</button></div></div>${jobList}</section>
@@ -235,6 +270,7 @@ function board() {
         ${busy ? '<button class="button danger small" data-action="pause">暂停</button>' : ''}
       </div>
     </div>
+    ${duplicateBanner}
     ${jobList}
   </section>${report ? screenReport(report) : ''}`;
 }
@@ -547,7 +583,7 @@ async function action(name, id) {
         toast(state.account === 'secondary' ? '已切换到账号 2，请打开独立浏览器登录。' : '已切换到账号 1。');
         return;
       }
-      case 'demo': await api('/mode', { mode: state.mode === 'demo' ? 'real' : 'demo' }); selected = ''; checked.clear(); await refresh(); renderContent(); toast(state.mode === 'demo' ? '已进入隔离的本地演示。可以筛选岗位后勾选打招呼。' : '已返回真实工作区'); break;
+      case 'demo': await api('/mode', { mode: state.mode === 'demo' ? 'real' : 'demo' }); selected = ''; checked.clear(); highlightDuplicateRecipients = false; await refresh(); renderContent(); toast(state.mode === 'demo' ? '已进入隔离的本地演示。可以筛选岗位后勾选打招呼。' : '已返回真实工作区'); break;
       case 'visible': await api('/browser', { headless: false }); toast('已打开浏览器窗口，请在窗口内操作登录。'); break;
       case 'reset-job': await api('/jobs/reset', { id }); toast('已返回草稿，请重新核对。'); break;
       case 'screen': {
@@ -557,10 +593,33 @@ async function action(name, id) {
           districtDraft = null;
         }
         state = await api('/jobs/screen', {});
-        checked.clear(); selected = ''; renderContent();
+        checked.clear(); selected = ''; highlightDuplicateRecipients = false; renderContent();
         toast('正在搜索并筛选岗位'); break;
       }
-      case 'greet-selected': await api('/jobs/greet-selected', { ids: [...checked] }); checked.clear(); selected = ''; toast('正在给选中岗位打招呼，成功后可在「已打招呼」查看'); break;
+      case 'greet-selected': {
+        const candidateSet = new Set(state.candidateIds);
+        const duplicateGroups = findDuplicateRecipientGroups(state.jobs.filter(job => candidateSet.has(job.id)));
+        if (duplicateGroups.length) {
+          highlightDuplicateRecipients = true;
+          renderContent();
+          scrollToDuplicateJob(duplicateGroups[0].jobIds[0]);
+          const labels = duplicateGroups.slice(0, 3).map(g => `${g.company} · ${g.recruiter}（${g.jobIds.length} 个）`).join('、');
+          const more = duplicateGroups.length > 3 ? ` 等 ${duplicateGroups.length} 组` : '';
+          toast(`本次选择中有同公司、同招聘者（${labels}${more}），已在列表中标注，请每组只保留 1 个`, true);
+          return;
+        }
+        try {
+          await api('/jobs/greet-selected', { ids: [...checked] });
+        } catch (error) {
+          if (error.code === 'duplicate_recipient') {
+            highlightDuplicateRecipients = true;
+            renderContent();
+            scrollToDuplicateJob(error.groups?.[0]?.jobIds?.[0]);
+          }
+          throw error;
+        }
+        highlightDuplicateRecipients = false; checked.clear(); selected = ''; toast('正在给选中岗位打招呼，成功后可在「已打招呼」查看'); break;
+      }
       case 'lookup-recruiting-email': {
         const targetCount = checked.size || state.candidateIds.length;
         if (targetCount > EMAIL_LOOKUP_LIMIT) { toast(`一次最多查询 ${EMAIL_LOOKUP_LIMIT} 个岗位，请缩小勾选范围`, true); return; }
@@ -595,9 +654,26 @@ document.addEventListener('click', event => {
   if (event.target.closest('[data-action="toggle-select-all"]')) {
     if (pending || view !== 'board') return;
     const ids = state.candidateIds;
-    checked = ids.every(id => checked.has(id)) ? new Set() : new Set(ids);
+    const clearing = ids.every(id => checked.has(id));
+    checked = clearing ? new Set() : new Set(ids);
+    if (clearing) highlightDuplicateRecipients = false;
     renderContent();
     $('[data-action="toggle-select-all"]')?.focus({ preventScroll: true });
+    return;
+  }
+  const focusDup = event.target.closest('[data-action="focus-duplicate"]');
+  if (focusDup) { scrollToDuplicateJob(focusDup.dataset.id, true); return; }
+  if (event.target.closest('[data-action="dedupe-selected"]')) {
+    if (pending || view !== 'board') return;
+    const candidateSet = new Set(state.candidateIds);
+    const groups = findDuplicateRecipientGroups(state.jobs.filter(job => candidateSet.has(job.id)));
+    let removed = 0;
+    for (const group of groups) {
+      for (const extraId of group.jobIds.slice(1)) if (checked.delete(extraId)) removed++;
+    }
+    highlightDuplicateRecipients = false;
+    renderContent();
+    toast(removed ? `已取消勾选 ${removed} 个重复岗位，每组保留第 1 个` : '当前已无重复岗位');
     return;
   }
   const button = event.target.closest('[data-action]'); if (button) { action(button.dataset.action, button.dataset.id).catch(error => toast(error.message, true)); return; }

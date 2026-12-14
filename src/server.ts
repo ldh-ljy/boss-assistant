@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { Runtime } from './runtime.js';
 import { AiService, aiBaseUrl } from './ai.js';
-import { jobUrl, bossPageUrl, configSchema, districtsSchema, type Config } from './types.js';
+import { jobUrl, bossPageUrl, configSchema, districtsSchema, DuplicateRecipientError, type Config } from './types.js';
 import { searchCityCodes } from './search.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { filterIssues } from './filters.js';
@@ -101,6 +101,7 @@ export function createApp(dataDir = resolve(root, 'data')) {
       try { if (runtime.switching && path !== '/pause') throw new BusyError('正在切换浏览器，请稍候'); res.json(await action(req.body ?? {})); }
       catch (error) {
         if (error instanceof ConflictError) { res.status(409).json({ code: error.code, error: error.message }); return; }
+        if (error instanceof DuplicateRecipientError) { res.status(400).json({ code: error.code, error: error.message, groups: error.groups }); return; }
         const message = error instanceof z.ZodError ? error.issues.map(i => /[\u4e00-\u9fff]/.test(i.message) ? i.message : `${i.path.join('.')}: ${i.message}`).join('；') : (error as Error).message;
         res.status(error instanceof BusyError && path === '/settings' ? 409 : 400).json({ error: message });
       } finally { if (!concurrent) mutating = false; }

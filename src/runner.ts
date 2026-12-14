@@ -1,5 +1,5 @@
 import { Store } from './store.js';
-import { classifyReply, PausedError, ReviewError, UncertainError, type Adapter, type Config, type Job } from './types.js';
+import { classifyReply, DuplicateRecipientError, PausedError, ReviewError, UncertainError, type Adapter, type Config, type DuplicateRecipientGroup, type Job } from './types.js';
 import { filterIssues } from './filters.js';
 import type { operationPace } from './operation-pace.js';
 
@@ -33,15 +33,20 @@ export class Runner {
     if (!ids.length || ids.length > config.batchLimit) throw new Error(`请选择1至${config.batchLimit}个岗位`);
     const jobs = [...new Set(ids)].map(id => this.store.get(id));
     const submitted = this.store.submittedIds(jobs);
-    const recipients = new Set<string>();
+    const recipients = new Map<string, DuplicateRecipientGroup>();
     for (const job of jobs) {
       if (submitted.has(job.id)) throw new Error('该岗位已打招呼，请在「已打招呼」查看');
       if (job.state !== 'draft' && !(allowQueued && job.state === 'queued')) throw new Error('只能选择尚未联系的岗位');
       if (!job.title || !job.company || !job.recruiter || !job.description) throw new Error('岗位信息不完整，请先读取详情并核对公司和招聘者');
       if (config.greetingMode === 'compose' && !job.greeting.trim()) throw new Error('请先填写招呼语');
       const recipient = `${job.company}\0${job.recruiter}`;
-      if (recipients.has(recipient)) throw new Error('本次选择中有同公司、同招聘者，请只保留一个岗位');
-      recipients.add(recipient);
+      const group = recipients.get(recipient);
+      if (group) group.jobIds.push(job.id);
+      else recipients.set(recipient, { company: job.company, recruiter: job.recruiter, jobIds: [job.id] });
+    }
+    const duplicateGroups = [...recipients.values()].filter(group => group.jobIds.length > 1);
+    if (duplicateGroups.length) throw new DuplicateRecipientError(duplicateGroups);
+    for (const job of jobs) {
       const issues = filterIssues(job, config);
       if (issues.length) throw new Error(issues.join('；'));
       if (this.store.jobs().some(other => other.id !== job.id && other.company === job.company && other.recruiter === job.recruiter && !['draft', 'filtered', ...(allowQueued ? ['queued'] : [])].includes(other.state))) throw new Error('已有同公司、同招聘者的联系记录，请先核查');

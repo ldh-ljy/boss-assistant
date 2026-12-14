@@ -173,7 +173,12 @@ test('same recipient is rejected within a batch; exclusion rules are checked bef
   const f = fixture();
   try {
     const other = f.store.add({ ...f.job, id: 'other', url: 'https://www.zhipin.com/job_detail/other.html' });
-    assert.throws(() => f.runner.queue([f.job.id, other.id]), /招聘者/);
+    let duplicateError: unknown;
+    try { f.runner.queue([f.job.id, other.id]); } catch (error) { duplicateError = error; }
+    assert.ok(duplicateError instanceof Error);
+    assert.match(duplicateError.message, /招聘者/);
+    assert.deepEqual((duplicateError as { code?: string; groups?: unknown }).code, 'duplicate_recipient');
+    assert.deepEqual((duplicateError as { groups?: unknown }).groups, [{ company: f.job.company, recruiter: f.job.recruiter, jobIds: [f.job.id, other.id] }]);
     assert.ok(f.store.jobs().every(j => j.state === 'draft'));
     f.store.saveConfig({ ...f.store.config(), excludes: ['测试公司'] });
     assert.throws(() => f.runner.queue([f.job.id]), /排除/);

@@ -62,6 +62,20 @@ main,.workspace,.work-grid>*,.settings-grid>*{min-width:0}@media(max-width:700px
 .job-title{font-size:14px}
 .job-company{font-size:12px;color:#586a60;overflow-wrap:anywhere}
 .job-meta .salary{font-size:12px;font-weight:650}
+.duplicate-banner{
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 14px;
+  padding:11px 21px;background:#fdf6e7;border-top:1px solid #ecd9b0;color:#7a5616;font-size:12px
+}
+.duplicate-banner-text{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-width:0;flex:1 1 320px}
+.duplicate-groups{display:inline-flex;flex-wrap:wrap;gap:6px}
+.duplicate-group-chip{
+  border:1px solid #e2c78e;background:#fff;color:#7a5616;border-radius:999px;
+  padding:2px 10px;font-size:11px;line-height:1.5;max-width:100%;overflow-wrap:anywhere
+}
+.duplicate-group-chip:hover{background:#faf0da}
+.job-row.duplicate-recipient{background:#fdf7eb;box-shadow:inset 4px 0 0 #d08c32}
+.job-row.duplicate-recipient:hover,.job-row.duplicate-recipient.selected{background:#faf0da}
+.duplicate-badge{font-weight:600}
 .timeline-footer{display:flex;justify-content:center;padding:0 15px 16px}
 .settings-feedback{
   display:flex;justify-content:flex-end;min-height:20px;margin-bottom:8px;
@@ -84,7 +98,7 @@ main,.workspace,.work-grid>*,.settings-grid>*{min-width:0}@media(max-width:700px
   .sidebar nav{margin-top:13px;flex-wrap:wrap}
   .workspace{padding-top:20px}
   .page-intro{gap:9px;margin-bottom:14px}
-  .search-options,.selection-toolbar{padding-inline:15px}
+  .search-options,.selection-toolbar,.duplicate-banner{padding-inline:15px}
   .topbar .breadcrumb{overflow-wrap:anywhere}
   .candidate-panel .job-row{padding-block:12px}
 }

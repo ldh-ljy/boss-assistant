@@ -739,6 +739,33 @@ test('workbench handles 403 notice, multi-tab settings, district search, report 
       aiMock.closeAllConnections?.();
       await new Promise<void>(resolve => aiMock.close(() => resolve()));
     }
+
+    // 4. Duplicate recipient highlighting on greet-selected: marks matching groups, clears live on uncheck, and supports one-click dedupe
+    const d1 = runtime.store.add({ url: 'https://www.zhipin.com/job_detail/dup-a1.html', title: 'Agent 架构师 A1', company: '同心科技', recruiter: '赵女士', salary: '20-28K', location: '杭州·余杭区', description: 'Python Agent 长期岗位' });
+    const d2 = runtime.store.add({ url: 'https://www.zhipin.com/job_detail/dup-a2.html', title: 'Agent 开发 A2', company: '同心科技', recruiter: '赵女士', salary: '20-28K', location: '杭州·余杭区', description: 'Python Agent 长期岗位' });
+    const d3 = runtime.store.add({ url: 'https://www.zhipin.com/job_detail/dup-b1.html', title: 'AI 工程师 B1', company: '星河智能', recruiter: '钱先生', salary: '20-28K', location: '杭州·西湖区', description: 'Python AI 长期岗位' });
+    const d4 = runtime.store.add({ url: 'https://www.zhipin.com/job_detail/dup-b2.html', title: 'AI 研发 B2', company: '星河智能', recruiter: '钱先生', salary: '20-28K', location: '杭州·西湖区', description: 'Python AI 长期岗位' });
+    runtime.store.saveScreenReport({ startedAt: new Date().toISOString(), reviewedJobIds: [d1.id, d2.id, d3.id, d4.id], excluded: [] });
+    runtime.store.saveConfig({ ...runtime.store.config(), districts: [], batchLimit: 10 });
+    await runtime.switchMode('demo');
+    await page1.click('[data-view="board"]');
+    await page1.click('[data-action="refresh"]');
+    await page1.waitForSelector(`input[data-check="${d1.id}"]`);
+    for (const id of [d1.id, d2.id, d3.id, d4.id]) await page1.click(`input[data-check="${id}"]`);
+    await page1.click('[data-action="greet-selected"]');
+    await page1.waitForSelector('.duplicate-banner');
+    assert.equal(await page1.$$eval('.job-row.duplicate-recipient', rows => rows.length), 4, 'all 4 duplicate rows are highlighted');
+    assert.equal(await page1.$$eval('.duplicate-group-chip', chips => chips.length), 2, '2 duplicate recipient groups are shown');
+    assert.match(await page1.$eval('#toast', el => el.textContent || ''), /同心科技 · 赵女士/);
+    // Unchecking one job in Group 1 immediately clears Group 1 highlights while keeping Group 2 highlighted.
+    await page1.click(`input[data-check="${d2.id}"]`);
+    assert.equal(await page1.$$eval('.job-row.duplicate-recipient', rows => rows.length), 2);
+    assert.equal(await page1.$$eval('.duplicate-group-chip', chips => chips.length), 1);
+    // One-click dedupe removes the remaining duplicate and clears the banner.
+    await page1.click('[data-action="dedupe-selected"]');
+    assert.equal(await page1.$('.duplicate-banner'), null);
+    assert.equal(await page1.$$eval('.job-row.duplicate-recipient', rows => rows.length), 0);
+    assert.equal(await page1.$$eval('input[data-check]:checked', boxes => boxes.length), 2);
   } finally {
     await browser.close();
     await runtime.close();

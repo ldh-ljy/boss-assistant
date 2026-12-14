@@ -123,6 +123,19 @@ export class PlatformRestrictionError extends ReviewError {
     super(`${head}${recovery}，任务已停止`);
   }
 }
+export interface DuplicateRecipientGroup {
+  company: string;
+  recruiter: string;
+  jobIds: string[];
+}
+export class DuplicateRecipientError extends Error {
+  readonly code = 'duplicate_recipient';
+  constructor(readonly groups: DuplicateRecipientGroup[]) {
+    const labels = groups.slice(0, 3).map(g => `${g.company} · ${g.recruiter}（${g.jobIds.length} 个）`).join('、');
+    const more = groups.length > 3 ? ` 等 ${groups.length} 组` : '';
+    super(`本次选择中有同公司、同招聘者（${labels}${more}），请只保留一个岗位`);
+  }
+}
 export class UncertainError extends Error {}
 export class PausedError extends Error {}
 export function jobUrl(value: string): string {
